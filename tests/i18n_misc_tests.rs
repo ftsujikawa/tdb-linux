@@ -59,7 +59,11 @@ fn lang_with_unknown_code_is_rejected() {
 #[test]
 fn error_messages_translate_but_identifiers_do_not() {
     let target = target_hello();
-    let out = run_script(&target, &[], &["lang en", "run", "break no_such_func_xyz", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["lang en", "run", "break no_such_func_xyz", "quit"],
+    );
     assert_contains(&out, "Error:");
     assert_contains(&out, "no_such_func_xyz");
     assert_not_contains(&out, "見つかりません");
@@ -70,7 +74,16 @@ fn error_messages_translate_but_identifiers_do_not() {
 fn help_lists_all_commands() {
     let target = target_hello();
     let out = run_script(&target, &[], &["help", "quit"]);
-    for cmd in ["run, r", "break <func>", "watch", "continue", "step", "print", "leak on|off", "quit, q"] {
+    for cmd in [
+        "run, r",
+        "break <func>",
+        "watch",
+        "continue",
+        "step",
+        "print",
+        "leak on|off",
+        "quit, q",
+    ] {
         assert_contains(&out, cmd);
     }
 }

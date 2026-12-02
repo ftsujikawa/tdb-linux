@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use gimli::Reader as _;
+use gimli::UnwindSection;
 use gimli::{EndianSlice, RunTimeEndian};
 use goblin::elf::Elf;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,11 +32,25 @@ pub struct MemberInfo {
 /// メンバ一覧を、配列は要素の型と要素数を保持する。
 #[derive(Debug, Clone)]
 pub enum TypeInfo {
-    Base { byte_size: u64, encoding: u8, name: String },
-    Pointer { pointee: Box<TypeInfo> },
-    Struct { name: Option<String>, is_union: bool, byte_size: u64, members: Vec<MemberInfo> },
+    Base {
+        byte_size: u64,
+        encoding: u8,
+        name: String,
+    },
+    Pointer {
+        pointee: Box<TypeInfo>,
+    },
+    Struct {
+        name: Option<String>,
+        is_union: bool,
+        byte_size: u64,
+        members: Vec<MemberInfo>,
+    },
     /// `count` は要素数(不明な場合は `None`。フレキシブル配列メンバ等)。
-    Array { element: Box<TypeInfo>, count: Option<u64> },
+    Array {
+        element: Box<TypeInfo>,
+        count: Option<u64>,
+    },
     /// 解決できなかった型(未対応の DIE 形式等)。符号なし8バイトとして扱う。
     Unknown,
 }
@@ -86,12 +102,42 @@ impl TypeInfo {
     }
 }
 
+/// CU のエンコーディングと .debug_addr / 基本型参照の解決に必要な情報。
+#[derive(Debug, Clone, Copy)]
+pub struct ExpressionContext {
+    pub encoding: gimli::Encoding,
+    pub addr_base: gimli::DebugAddrBase<usize>,
+    pub unit_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocationDescription {
+    pub context: ExpressionContext,
+    pub expression: Option<Vec<u8>>,
+    pub ranges: Vec<(u64, u64, Vec<u8>)>,
+}
+
+impl LocationDescription {
+    pub fn expression_at(&self, pc: u64) -> Option<&[u8]> {
+        self.ranges
+            .iter()
+            .find(|(begin, end, _)| *begin <= pc && pc < *end)
+            .map(|(_, _, expr)| expr.as_slice())
+            .or(self.expression.as_deref())
+    }
+}
+
+pub enum CfaDescription {
+    Register(gimli::Register, i64),
+    Expression(Vec<u8>),
+}
+
 /// ローカル変数/仮引数1つ分の情報。
 #[derive(Debug, Clone)]
 pub struct VarInfo {
     pub name: String,
-    /// `DW_AT_location` の生バイト列 (DWARF 式)。
-    pub location: Vec<u8>,
+    /// 単一の DWARF 式、または PC 範囲ごとのロケーションリスト。
+    pub location: LocationDescription,
     /// `print` の表示形式(16進+10進 or 10進のみ)の判定に使う。
     pub is_pointer: bool,
     /// 型情報。スカラー値の読み書きにも `->` による構造体メンバアクセスにも
@@ -105,10 +151,9 @@ pub struct VarInfo {
 /// 1つの関数 (`DW_TAG_subprogram`) の情報。
 pub struct SubprogramInfo {
     /// link-time アドレスでのアドレス範囲。
-    pub low_pc: u64,
-    pub high_pc: u64,
-    /// `DW_AT_frame_base` の生バイト列 (DWARF 式)。無い場合は空。
-    pub frame_base: Vec<u8>,
+    pub ranges: Vec<gimli::Range>,
+    /// フレームベースの場所記述。必要な場合にだけ評価する。
+    pub frame_base: LocationDescription,
     pub variables: Vec<VarInfo>,
 }
 
@@ -121,6 +166,11 @@ pub struct DwarfInfo {
     subprograms: Vec<SubprogramInfo>,
     /// コンパイル単位直下 (関数の外) にある変数。`show globals` で使う。
     globals: Vec<VarInfo>,
+    debug_addr: Vec<u8>,
+    base_types: HashMap<(usize, usize), gimli::ValueType>,
+    eh_frame: Vec<u8>,
+    debug_frame: Vec<u8>,
+    cfi_bases: gimli::BaseAddresses,
 }
 
 impl DwarfInfo {
@@ -149,18 +199,45 @@ impl DwarfInfo {
             &[]
         };
 
-        let load_section = |name: &str| -> Reader<'_> { EndianSlice::new(section_data(name), endian) };
+        let load_section =
+            |name: &str| -> Reader<'_> { EndianSlice::new(section_data(name), endian) };
 
         let dwarf = gimli::Dwarf::load(|id| -> Result<Reader<'_>, gimli::Error> {
             Ok(load_section(id.name()))
         })?;
 
+        let mut base_types = HashMap::new();
+        let mut cfi_bases = gimli::BaseAddresses::default();
+        for sh in &elf.section_headers {
+            match elf.shdr_strtab.get_at(sh.sh_name) {
+                Some(".eh_frame") => cfi_bases = cfi_bases.set_eh_frame(sh.sh_addr),
+                Some(".text") => cfi_bases = cfi_bases.set_text(sh.sh_addr),
+                Some(".got") => cfi_bases = cfi_bases.set_got(sh.sh_addr),
+                _ => {}
+            }
+        }
         let mut rows = Vec::new();
         let mut subprograms = Vec::new();
         let mut globals = Vec::new();
         let mut units = dwarf.units();
         while let Some(header) = units.next()? {
             let unit = dwarf.unit(header)?;
+            let unit_offset = unit.header.offset().0;
+            let mut entries = unit.entries();
+            while let Some(entry) = entries.next_dfs()? {
+                if entry.tag() == gimli::DW_TAG_base_type {
+                    if let (Some(gimli::AttributeValue::Encoding(encoding)), Some(size)) = (
+                        entry.attr_value(gimli::DW_AT_encoding),
+                        entry
+                            .attr_value(gimli::DW_AT_byte_size)
+                            .and_then(|a| a.udata_value()),
+                    ) {
+                        if let Some(ty) = gimli::ValueType::from_encoding(encoding, size) {
+                            base_types.insert((unit_offset, entry.offset().0), ty);
+                        }
+                    }
+                }
+            }
             let comp_dir = unit
                 .comp_dir
                 .as_ref()
@@ -188,7 +265,96 @@ impl DwarfInfo {
         }
         rows.sort_by_key(|r| r.addr);
 
-        Ok(DwarfInfo { rows, subprograms, globals })
+        Ok(DwarfInfo {
+            rows,
+            subprograms,
+            globals,
+            debug_addr: section_data(".debug_addr").to_vec(),
+            base_types,
+            eh_frame: section_data(".eh_frame").to_vec(),
+            debug_frame: section_data(".debug_frame").to_vec(),
+            cfi_bases,
+        })
+    }
+
+    pub fn indexed_address(
+        &self,
+        context: ExpressionContext,
+        index: gimli::DebugAddrIndex<usize>,
+    ) -> Result<u64> {
+        Ok(gimli::DebugAddr::from(gimli::EndianSlice::new(
+            &self.debug_addr,
+            gimli::LittleEndian,
+        ))
+        .get_address(context.encoding.address_size, context.addr_base, index)?)
+    }
+
+    pub fn base_type(
+        &self,
+        context: ExpressionContext,
+        offset: gimli::UnitOffset<usize>,
+    ) -> Result<gimli::ValueType> {
+        if offset.0 == 0 {
+            return Ok(gimli::ValueType::Generic);
+        }
+        self.base_types
+            .get(&(context.unit_offset, offset.0))
+            .copied()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}",
+                    rust_i18n::t!("dbg.location_unknown_type", offset = offset.0)
+                )
+            })
+    }
+
+    pub fn cfa(&self, pc: u64) -> Result<Option<CfaDescription>> {
+        let mut ctx = gimli::UnwindContext::new();
+        if !self.eh_frame.is_empty() {
+            let section = gimli::EhFrame::new(&self.eh_frame, gimli::LittleEndian);
+            match section.unwind_info_for_address(
+                &self.cfi_bases,
+                &mut ctx,
+                pc,
+                gimli::EhFrame::cie_from_offset,
+            ) {
+                Ok(row) => {
+                    return Ok(Some(match row.cfa() {
+                        gimli::CfaRule::RegisterAndOffset { register, offset } => {
+                            CfaDescription::Register(*register, *offset)
+                        }
+                        gimli::CfaRule::Expression(expr) => CfaDescription::Expression(
+                            expr.get(&section)?.0.to_slice()?.into_owned(),
+                        ),
+                    }))
+                }
+                Err(gimli::Error::NoUnwindInfoForAddress) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if !self.debug_frame.is_empty() {
+            let section = gimli::DebugFrame::new(&self.debug_frame, gimli::LittleEndian);
+            match section.unwind_info_for_address(
+                &self.cfi_bases,
+                &mut ctx,
+                pc,
+                gimli::DebugFrame::cie_from_offset,
+            ) {
+                Ok(row) => {
+                    return Ok(Some(match row.cfa() {
+                        gimli::CfaRule::RegisterAndOffset { register, offset } => {
+                            CfaDescription::Register(*register, *offset)
+                        }
+                        gimli::CfaRule::Expression(expr) => CfaDescription::Expression(
+                            expr.get(&section)?.0.to_slice()?.into_owned(),
+                        ),
+                    }))
+                }
+                Err(gimli::Error::NoUnwindInfoForAddress) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(None)
     }
 
     /// addr(link-time アドレス)を含む行情報を返す。
@@ -241,7 +407,11 @@ impl DwarfInfo {
     /// 変数/仮引数を探す。
     pub fn find_variable(&self, pc: u64, name: &str) -> Option<(&SubprogramInfo, &VarInfo)> {
         for sub in &self.subprograms {
-            if pc >= sub.low_pc && pc < sub.high_pc {
+            if sub
+                .ranges
+                .iter()
+                .any(|range| range.begin <= pc && pc < range.end)
+            {
                 if let Some(v) = sub.variables.iter().find(|v| v.name == name) {
                     return Some((sub, v));
                 }
@@ -253,7 +423,11 @@ impl DwarfInfo {
     /// pc (link-time アドレス)を含む関数を探す。`show locals`/`show args`
     /// で現在のスコープの変数一覧を得るのに使う。
     pub fn find_subprogram(&self, pc: u64) -> Option<&SubprogramInfo> {
-        self.subprograms.iter().find(|sub| pc >= sub.low_pc && pc < sub.high_pc)
+        self.subprograms.iter().find(|sub| {
+            sub.ranges
+                .iter()
+                .any(|range| range.begin <= pc && pc < range.end)
+        })
     }
 
     /// コンパイル単位直下(関数の外)にあるグローバル変数の一覧。
@@ -269,6 +443,7 @@ impl DwarfInfo {
 }
 
 /// SLEB128 (符号付き可変長整数) をデコードする。DWARF 式のオペランド解析に使う。
+#[cfg(test)]
 pub fn read_sleb128(bytes: &[u8]) -> Option<i64> {
     let mut result: i64 = 0;
     let mut shift: u32 = 0;
@@ -308,15 +483,19 @@ fn walk_for_subprograms<'a>(
 ) -> Result<()> {
     let tag = node.entry().tag();
     if tag == gimli::DW_TAG_subprogram {
-        if let Some((low_pc, high_pc, frame_base)) = subprogram_shell(node.entry()) {
+        if let Some((ranges, frame_base)) = subprogram_shell(dwarf, unit, node.entry()) {
             let mut variables = Vec::new();
             let mut children = node.children();
             while let Some(child) = children.next()? {
                 collect_vars(dwarf, unit, child, &mut variables, out, globals)?;
             }
-            out.push(SubprogramInfo { low_pc, high_pc, frame_base, variables });
-            return Ok(());
+            out.push(SubprogramInfo {
+                ranges,
+                frame_base,
+                variables,
+            });
         }
+        return Ok(());
     }
     if tag == gimli::DW_TAG_variable {
         if let Some(v) = build_var(dwarf, unit, node.entry(), false) {
@@ -370,22 +549,86 @@ fn collect_vars<'a>(
     Ok(())
 }
 
-fn subprogram_shell<R: gimli::Reader>(
-    entry: &gimli::DebuggingInformationEntry<R>,
-) -> Option<(u64, u64, Vec<u8>)> {
-    let low_pc = match entry.attr_value(gimli::DW_AT_low_pc)? {
-        gimli::AttributeValue::Addr(a) => a,
-        _ => return None,
+fn subprogram_shell<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
+) -> Option<(Vec<gimli::Range>, LocationDescription)> {
+    let mut iter = dwarf.die_ranges(unit, entry).ok()?;
+    let mut ranges = Vec::new();
+    while let Some(range) = iter.next().ok()? {
+        if range.begin < range.end {
+            ranges.push(range);
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    let frame_base = build_location(dwarf, unit, entry.attr_value(gimli::DW_AT_frame_base))?;
+    Some((ranges, frame_base))
+}
+
+fn build_location<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    attr: Option<gimli::AttributeValue<Reader<'a>>>,
+) -> Option<LocationDescription> {
+    let context = ExpressionContext {
+        encoding: unit.encoding(),
+        addr_base: unit.addr_base,
+        unit_offset: unit.header.offset().0,
     };
-    let high_pc = match entry.attr_value(gimli::DW_AT_high_pc)? {
-        gimli::AttributeValue::Addr(a) => a,
-        other => low_pc.wrapping_add(other.udata_value()?),
+    let mut location = LocationDescription {
+        context,
+        expression: None,
+        ranges: Vec::new(),
     };
-    let frame_base = match entry.attr_value(gimli::DW_AT_frame_base) {
-        Some(gimli::AttributeValue::Exprloc(expr)) => expr.0.to_slice().ok()?.into_owned(),
-        _ => Vec::new(),
-    };
-    Some((low_pc, high_pc, frame_base))
+    match attr {
+        Some(gimli::AttributeValue::Exprloc(expr)) => {
+            location.expression = Some(expr.0.to_slice().ok()?.into_owned())
+        }
+        Some(attr) => {
+            if let Some(mut list) = dwarf.attr_locations(unit, attr).ok()? {
+                while let Some(entry) = list.next().ok()? {
+                    let bytes = entry.data.0.to_slice().ok()?.into_owned();
+                    if entry.range.begin == 0 && entry.range.end == u64::MAX {
+                        location.expression = Some(bytes);
+                    } else {
+                        location
+                            .ranges
+                            .push((entry.range.begin, entry.range.end, bytes));
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    Some(location)
+}
+
+/// 最適化後の具体 DIE が名前・型を抽象 DIE から継承する場合に対応する。
+fn inherited_attr<'a>(
+    unit: &gimli::Unit<Reader<'a>>,
+    entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    attr: gimli::DwAt,
+    depth: usize,
+) -> Option<gimli::AttributeValue<Reader<'a>>> {
+    if let Some(value) = entry.attr_value(attr) {
+        return Some(value);
+    }
+    if depth >= 16 {
+        return None;
+    }
+    for reference in [gimli::DW_AT_abstract_origin, gimli::DW_AT_specification] {
+        if let Some(gimli::AttributeValue::UnitRef(offset)) = entry.attr_value(reference) {
+            if let Ok(origin) = unit.entry(offset) {
+                if let Some(value) = inherited_attr(unit, &origin, attr, depth + 1) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// DIE の `DW_AT_name` を解決する。
@@ -394,8 +637,13 @@ fn die_name<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
 ) -> Option<String> {
-    let av = entry.attr_value(gimli::DW_AT_name)?;
-    dwarf.attr_string(unit, av).ok()?.to_string().ok().map(|s| s.to_string())
+    let av = inherited_attr(unit, entry, gimli::DW_AT_name, 0)?;
+    dwarf
+        .attr_string(unit, av)
+        .ok()?
+        .to_string()
+        .ok()
+        .map(|s| s.to_string())
 }
 
 fn build_var<'a>(
@@ -405,16 +653,41 @@ fn build_var<'a>(
     is_param: bool,
 ) -> Option<VarInfo> {
     let name = die_name(dwarf, unit, &entry)?;
-    let location = match entry.attr_value(gimli::DW_AT_location)? {
-        gimli::AttributeValue::Exprloc(expr) => expr.0.to_slice().ok()?.into_owned(),
-        _ => return None,
-    };
-    let ty = match entry.attr_value(gimli::DW_AT_type) {
+    let mut location = build_location(dwarf, unit, entry.attr_value(gimli::DW_AT_location))?;
+    if location.expression.is_none() && location.ranges.is_empty() {
+        if let Some(value) = inherited_attr(unit, entry, gimli::DW_AT_const_value, 0) {
+            let bytes = match value {
+                gimli::AttributeValue::Block(bytes) => bytes.to_slice().ok()?.into_owned(),
+                gimli::AttributeValue::Sdata(n) => n.to_le_bytes().to_vec(),
+                other => other.udata_value()?.to_le_bytes().to_vec(),
+            };
+            // DW_OP_implicit_value followed by a ULEB128 byte count.
+            let mut expr = vec![0x9e];
+            let mut len = bytes.len();
+            loop {
+                let byte = (len & 0x7f) as u8;
+                len >>= 7;
+                expr.push(byte | if len != 0 { 0x80 } else { 0 });
+                if len == 0 {
+                    break;
+                }
+            }
+            expr.extend(bytes);
+            location.expression = Some(expr);
+        }
+    }
+    let ty = match inherited_attr(unit, entry, gimli::DW_AT_type, 0) {
         Some(gimli::AttributeValue::UnitRef(off)) => resolve_full_type(dwarf, unit, off, 0),
         _ => TypeInfo::Unknown,
     };
     let is_pointer = ty.is_pointer();
-    Some(VarInfo { name, location, is_pointer, ty, is_param })
+    Some(VarInfo {
+        name,
+        location,
+        is_pointer,
+        ty,
+        is_param,
+    })
 }
 
 /// 型解決の再帰の深さの上限。構造体が(ポインタ経由で)自分自身を含む
@@ -447,7 +720,9 @@ fn resolve_full_type<'a>(
                     }
                     _ => TypeInfo::Unknown,
                 };
-                return TypeInfo::Pointer { pointee: Box::new(pointee) };
+                return TypeInfo::Pointer {
+                    pointee: Box::new(pointee),
+                };
             }
             gimli::DW_TAG_base_type => {
                 let byte_size = entry
@@ -464,15 +739,26 @@ fn resolve_full_type<'a>(
                     })
                     .unwrap_or(0);
                 let name = die_name(dwarf, unit, &entry).unwrap_or_else(|| "?".to_string());
-                return TypeInfo::Base { byte_size, encoding, name };
+                return TypeInfo::Base {
+                    byte_size,
+                    encoding,
+                    name,
+                };
             }
             gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type => {
                 let name = die_name(dwarf, unit, &entry);
                 let is_union = entry.tag() == gimli::DW_TAG_union_type;
-                let byte_size =
-                    entry.attr_value(gimli::DW_AT_byte_size).and_then(|v| v.udata_value()).unwrap_or(0);
+                let byte_size = entry
+                    .attr_value(gimli::DW_AT_byte_size)
+                    .and_then(|v| v.udata_value())
+                    .unwrap_or(0);
                 let members = collect_members(dwarf, unit, offset, depth + 1);
-                return TypeInfo::Struct { name, is_union, byte_size, members };
+                return TypeInfo::Struct {
+                    name,
+                    is_union,
+                    byte_size,
+                    members,
+                };
             }
             gimli::DW_TAG_array_type => {
                 let element = match entry.attr_value(gimli::DW_AT_type) {
@@ -488,7 +774,10 @@ fn resolve_full_type<'a>(
                 let dims = array_dims(unit, offset);
                 let mut ty = element;
                 for count in dims.into_iter().rev() {
-                    ty = TypeInfo::Array { element: Box::new(ty), count };
+                    ty = TypeInfo::Array {
+                        element: Box::new(ty),
+                        count,
+                    };
                 }
                 return ty;
             }
@@ -512,7 +801,10 @@ fn resolve_full_type<'a>(
 /// `DW_TAG_subrange_type` (次元ごとの要素数) を、外側の次元から順に集める。
 /// 要素数は `DW_AT_count` を優先し、無ければ `DW_AT_upper_bound + 1` を使う。
 /// どちらも無い場合 (不完全配列型等) は `None` とする。
-fn array_dims<'a>(unit: &gimli::Unit<Reader<'a>>, array_offset: gimli::UnitOffset) -> Vec<Option<u64>> {
+fn array_dims<'a>(
+    unit: &gimli::Unit<Reader<'a>>,
+    array_offset: gimli::UnitOffset,
+) -> Vec<Option<u64>> {
     let mut dims = Vec::new();
     let Ok(mut tree) = unit.entries_tree(Some(array_offset)) else {
         return dims;
@@ -526,9 +818,15 @@ fn array_dims<'a>(unit: &gimli::Unit<Reader<'a>>, array_offset: gimli::UnitOffse
         if entry.tag() != gimli::DW_TAG_subrange_type {
             continue;
         }
-        let count = entry.attr_value(gimli::DW_AT_count).and_then(|v| v.udata_value()).or_else(|| {
-            entry.attr_value(gimli::DW_AT_upper_bound).and_then(|v| v.udata_value()).map(|u| u + 1)
-        });
+        let count = entry
+            .attr_value(gimli::DW_AT_count)
+            .and_then(|v| v.udata_value())
+            .or_else(|| {
+                entry
+                    .attr_value(gimli::DW_AT_upper_bound)
+                    .and_then(|v| v.udata_value())
+                    .map(|u| u + 1)
+            });
         dims.push(count);
     }
     dims

@@ -30,12 +30,30 @@ fn stepi_advances_single_instruction() {
     let out = run_script(
         &target,
         &[],
-        &["break add", "run", "continue", "info registers", "stepi", "info registers", "quit"],
+        &[
+            "break add",
+            "run",
+            "continue",
+            "info registers",
+            "stepi",
+            "info registers",
+            "quit",
+        ],
     );
 
-    let rip_lines: Vec<&str> = out.lines().filter(|l| l.trim_start().starts_with("rip ")).collect();
-    assert_eq!(rip_lines.len(), 2, "expected two 'rip' lines in info registers output\n{out}");
-    assert_ne!(rip_lines[0], rip_lines[1], "rip should change after stepi\n{out}");
+    let rip_lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.trim_start().starts_with("rip "))
+        .collect();
+    assert_eq!(
+        rip_lines.len(),
+        2,
+        "expected two 'rip' lines in info registers output\n{out}"
+    );
+    assert_ne!(
+        rip_lines[0], rip_lines[1],
+        "rip should change after stepi\n{out}"
+    );
     assert_contains(&out, "停止 (SIGTRAP)");
 }
 
@@ -67,7 +85,11 @@ fn nexti_steps_over_call_without_entering_callee_breakpoint() {
 #[test]
 fn step_advances_source_line_and_can_step_into_call() {
     let target = target_struct();
-    let out = run_script(&target, &[], &["break main", "run", "continue", "step", "step", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["break main", "run", "continue", "step", "step", "quit"],
+    );
 
     assert_contains(&out, "target.c:19");
     assert_contains(&out, "target.c:20");
@@ -81,7 +103,19 @@ fn next_steps_over_call_at_source_level() {
     let out = run_script(
         &target,
         &[],
-        &["break main", "run", "continue", "next", "next", "next", "next", "next", "next", "next", "quit"],
+        &[
+            "break main",
+            "run",
+            "continue",
+            "next",
+            "next",
+            "next",
+            "next",
+            "next",
+            "next",
+            "next",
+            "quit",
+        ],
     );
 
     // main 内の行 (19 -> 26 付近) を順に辿るはずで、add 内部の行 (13,14) は
@@ -95,7 +129,11 @@ fn next_steps_over_call_at_source_level() {
 #[test]
 fn up_returns_to_caller_frame() {
     let target = target_struct();
-    let out = run_script(&target, &[], &["break add", "run", "continue", "up", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["break add", "run", "continue", "up", "quit"],
+    );
 
     assert_contains(&out, "<add>");
     assert_contains(&out, "<main>");
@@ -106,7 +144,11 @@ fn up_returns_to_caller_frame() {
 #[test]
 fn kill_terminates_process_and_blocks_further_continue() {
     let target = target_hello();
-    let out = run_script(&target, &[], &["break add", "run", "continue", "kill", "continue", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["break add", "run", "continue", "kill", "continue", "quit"],
+    );
 
     assert_contains(&out, "プロセスを終了しました");
     assert_contains(&out, "プロセスは実行されていません");
@@ -187,7 +229,10 @@ fn execution_target() -> std::path::PathBuf {
 }
 
 fn instruction_address(target: &std::path::Path, symbol: &str) -> u64 {
-    let output = std::process::Command::new("nm").arg(target).output().unwrap();
+    let output = std::process::Command::new("nm")
+        .arg(target)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
     let symbols = String::from_utf8(output.stdout).unwrap();
     let address = symbols
@@ -286,7 +331,10 @@ fn source_next_reports_a_breakpoint_reached_inside_an_indirect_call() {
             "quit",
         ],
     );
-    assert_contains(&out, &format!("ブレークポイントで停止: {store:#x} <store_value>"));
+    assert_contains(
+        &out,
+        &format!("ブレークポイントで停止: {store:#x} <store_value>"),
+    );
     assert_contains(&out, &format!("$rip = {store:#x}"));
     assert_not_contains(&out, "エラー:");
 }
@@ -373,7 +421,15 @@ fn instruction_steps_at_a_call_breakpoint_stop_in_the_expected_frame() {
         let out = run_script(
             &target,
             &[],
-            &["run", &at_call, "continue", command, "print/x $rip", "x/4 $rdi", "quit"],
+            &[
+                "run",
+                &at_call,
+                "continue",
+                command,
+                "print/x $rip",
+                "x/4 $rdi",
+                "quit",
+            ],
         );
         assert_contains(&out, &format!("ブレークポイントで停止: {call:#x}"));
         assert_contains(&out, &format!("$rip = {expected:#x}"));
@@ -385,14 +441,17 @@ fn instruction_steps_at_a_call_breakpoint_stop_in_the_expected_frame() {
 #[test]
 fn source_steps_at_a_call_line_enter_or_skip_the_callee() {
     let target = build_example("break_target", "break_target.c", &["-no-pie"]);
-    for (command, expected, other) in [
-        ("step", ">   4", ">  15"),
-        ("next", ">  15", ">   4"),
-    ] {
+    for (command, expected, other) in [("step", ">   4", ">  15"), ("next", ">  15", ">   4")] {
         let out = run_script(
             &target,
             &[],
-            &["break break_target.c:14", "run", "continue", command, "quit"],
+            &[
+                "break break_target.c:14",
+                "run",
+                "continue",
+                command,
+                "quit",
+            ],
         );
         assert_contains(&out, ">  14");
         assert_contains(&out, expected);
@@ -557,5 +616,78 @@ fn source_step_reports_signal_termination_inside_an_undebugged_function() {
 
     assert_count(&out, "Stopped at breakpoint:", 1);
     assert_count(&out, "Process terminated by signal SIGKILL", 1);
+    assert_not_contains(&out, "Error:");
+}
+
+#[test]
+fn false_conditional_breakpoint_preserves_fault_and_exit_events() {
+    let target = execution_target();
+    for (symbol, argument, expected) in [
+        ("illegal_instruction", "illegal", "SIGILL"),
+        ("exit_syscall", "syscall", "Process exited (code=9)"),
+    ] {
+        let address = instruction_address(&target, symbol);
+        let breakpoint = format!("break *{address:#x} if 0");
+        let out = run_script(
+            &target,
+            &[argument],
+            &["lang en", "run", &breakpoint, "continue", "quit"],
+        );
+        assert_contains(&out, expected);
+        assert_not_contains(&out, "Stopped at breakpoint:");
+        assert_not_contains(&out, "Error:");
+    }
+}
+
+#[test]
+fn nexti_stops_at_return_address_even_when_its_breakpoint_condition_is_false() {
+    let target = execution_target();
+    let call = instruction_address(&target, "indirect_call");
+    let after = instruction_address(&target, "after_indirect_call");
+    let first = format!("break *{call:#x}");
+    let second = format!("break *{after:#x} if 0");
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "lang en",
+            "run",
+            &first,
+            &second,
+            "continue",
+            "nexti",
+            "print/x $rip",
+            "continue",
+            "quit",
+        ],
+    );
+    assert_contains(&out, &format!("$rip = {after:#x}"));
+    assert_contains(&out, "Process exited (code=0)");
+    assert_not_contains(&out, "Error:");
+}
+
+#[test]
+fn false_condition_preserves_watchpoint_stop_while_stepping_over_breakpoint() {
+    let target = execution_target();
+    let store = instruction_address(&target, "store_value");
+    let conditional = format!("break *{store:#x} if 0");
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "lang en",
+            "break call_store",
+            "run",
+            "continue",
+            "watch *$rdi 4",
+            &conditional,
+            "continue",
+            "print/d *$rdi",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "Watchpoint 2");
+    assert_contains(&out, "*$rdi = 17");
+    assert_eq!(out.matches("Stopped at breakpoint:").count(), 1, "{out}");
     assert_not_contains(&out, "Error:");
 }

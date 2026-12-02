@@ -433,9 +433,9 @@ impl Debugger {
             self.load_bias = 0;
         }
 
-        let pending: Vec<String> = self.pending_breaks.drain(..).collect();
-        for spec in pending {
-            if let Err(e) = self.install_breakpoint_by_spec(&spec) {
+        let pending: Vec<_> = self.pending_breaks.drain(..).collect();
+        for (spec, condition) in pending {
+            if let Err(e) = self.break_at_spec_with_condition(&spec, condition.as_deref()) {
                 eprintln!(
                     "{}",
                     t!("dbg.bp_install_failed_named", spec = spec, err = e)

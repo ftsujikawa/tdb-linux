@@ -10,7 +10,11 @@ use support::*;
 #[test]
 fn break_by_function_name_skips_prologue() {
     let target = target_hello();
-    let out = run_script(&target, &[], &["run", "break add", "info breakpoints", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["run", "break add", "info breakpoints", "quit"],
+    );
 
     assert_contains(&out, "ブレークポイント 1 を add (0x");
     // 一覧表示ではオフセット付き <add+0x...> になる(先頭に一致しない)。
@@ -21,7 +25,11 @@ fn break_by_function_name_skips_prologue() {
 #[test]
 fn break_by_file_and_line() {
     let target = target_hello();
-    let out = run_script(&target, &[], &["run", "break hello.c:4", "info breakpoints", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["run", "break hello.c:4", "info breakpoints", "quit"],
+    );
 
     // 設置メッセージのラベルは DWARF 側で解決した(フルパスの)ファイル名:
     // 行番号になる(ユーザーが入力した短縮名そのままではない)。
@@ -46,7 +54,11 @@ fn break_before_run_is_deferred_then_resolved_on_run() {
 #[test]
 fn duplicate_breakpoint_at_same_address_is_rejected() {
     let target = target_hello();
-    let out = run_script(&target, &[], &["run", "break add", "break add", "info breakpoints", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["run", "break add", "break add", "info breakpoints", "quit"],
+    );
 
     assert_contains(&out, "エラー:");
     assert_contains(&out, "ブレークポイント 1");
@@ -59,7 +71,11 @@ fn duplicate_breakpoint_at_same_address_is_rejected() {
 #[test]
 fn info_breakpoints_lists_all_with_location() {
     let target = target_hello();
-    let out = run_script(&target, &[], &["run", "break add", "break main", "info breakpoints", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["run", "break add", "break main", "info breakpoints", "quit"],
+    );
 
     assert_contains(&out, "1: 0x");
     assert_contains(&out, "<add+0x");
@@ -75,7 +91,14 @@ fn delete_removes_breakpoint_from_list() {
     let out = run_script(
         &target,
         &[],
-        &["run", "break add", "info breakpoints", "delete 1", "info breakpoints", "quit"],
+        &[
+            "run",
+            "break add",
+            "info breakpoints",
+            "delete 1",
+            "info breakpoints",
+            "quit",
+        ],
     );
 
     assert_contains(&out, "ブレークポイント 1 を削除しました");
@@ -88,7 +111,10 @@ fn break_unknown_function_after_run_errors() {
     let target = target_hello();
     let out = run_script(&target, &[], &["run", "break no_such_function_xyz", "quit"]);
 
-    assert_contains(&out, "エラー: シンボル 'no_such_function_xyz' が見つかりません");
+    assert_contains(
+        &out,
+        "エラー: シンボル 'no_such_function_xyz' が見つかりません",
+    );
 }
 
 /// TC-BP-09: `fork(2)` 由来の子プロセスにも、`fork` 前に設置した
@@ -98,7 +124,18 @@ fn breakpoint_set_before_fork_hits_in_child_process_too() {
     let target = target_fork();
     // work() へ2回 continue する: 親・子のどちらが先でも、2回で両方到達する
     // はず(work は各プロセス1回だけ最初に呼ばれる)。
-    let out = run_script(&target, &[], &["break work", "run", "continue", "continue", "info threads", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "break work",
+            "run",
+            "continue",
+            "continue",
+            "info threads",
+            "quit",
+        ],
+    );
 
     assert_count(&out, "ブレークポイントで停止: 0x", 2);
     assert_contains(&out, "[プロセス]");
@@ -456,4 +493,152 @@ fn breakpoint_added_after_fork_patches_and_restores_both_processes() {
     }
     assert_contains(&output, "ブレークポイント 2 を削除しました");
     assert_not_contains(&output, "エラー:");
+}
+
+#[test]
+fn conditional_breakpoint_skips_false_hits_and_stops_in_matching_call() {
+    let target = build_example("conditional_break_target", "break_target.c", &["-no-pie"]);
+    for prefix in [
+        vec!["run", "break add if right == 2 && left == 1"],
+        vec!["break add if right == 2 && left == 1", "run"],
+    ] {
+        let mut commands = prefix;
+        commands.extend([
+            "info breakpoints",
+            "continue",
+            "print right",
+            "print left",
+            "continue",
+            "quit",
+        ]);
+        let out = run_script(&target, &[], &commands);
+        assert_contains(&out, "if right == 2 && left == 1");
+        assert_contains(&out, "right = 2");
+        assert_contains(&out, "left = 1");
+        assert_eq!(out.matches("ブレークポイントで停止:").count(), 1, "{out}");
+        assert_contains(&out, "code=0");
+    }
+}
+
+#[test]
+fn conditional_source_breakpoint_works_with_pie_and_short_circuiting() {
+    let target = build_example(
+        "conditional_break_pie",
+        "break_target.c",
+        &["-fPIE", "-pie"],
+    );
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "break break_target.c:14 if i == 3 || (0 && missing_variable)",
+            "run",
+            "continue",
+            "print i",
+            "continue",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "i = 3");
+    assert_eq!(out.matches("ブレークポイントで停止:").count(), 1, "{out}");
+    assert_contains(&out, "code=0");
+}
+
+#[test]
+fn invalid_conditions_are_rejected_without_installing_a_breakpoint() {
+    let target = target_hello();
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "break add if",
+            "break add if 1 ==",
+            "break add unexpected",
+            "info breakpoints",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "使い方: break");
+    assert_contains(&out, "エラー:");
+    assert_not_contains(&out, "未実行のため");
+    assert_not_contains(&out, "1: 0x");
+}
+
+#[test]
+fn condition_evaluation_error_leaves_target_stopped_and_debugger_usable() {
+    let target = build_example("conditional_break_target", "break_target.c", &["-no-pie"]);
+    for condition in ["missing_variable", "1 / 0", "*0"] {
+        let command = format!("break add if {condition}");
+        let out = run_script(
+            &target,
+            &[],
+            &[
+                &command,
+                "run",
+                "continue",
+                "print right",
+                "delete 1",
+                "continue",
+                "quit",
+            ],
+        );
+        assert_contains(&out, "ブレークポイント条件の評価に失敗しました");
+        assert_contains(&out, "right = 1");
+        assert_contains(&out, "code=0");
+    }
+}
+
+#[test]
+fn duplicate_conditional_breakpoint_preserves_original_condition() {
+    let target = build_example("conditional_break_target", "break_target.c", &["-no-pie"]);
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "run",
+            "break add if right == 2",
+            "break add if right == 3",
+            "continue",
+            "print right",
+            "continue",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "エラー:");
+    assert_contains(&out, "right = 2");
+    assert_eq!(out.matches("ブレークポイントで停止:").count(), 1, "{out}");
+}
+
+#[test]
+fn conditional_address_breakpoint_uses_registers_before_function_prologue() {
+    let target = build_example("conditional_break_target", "break_target.c", &["-no-pie"]);
+    let nm = std::process::Command::new("nm")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(nm.status.success());
+    let symbols = String::from_utf8(nm.stdout).unwrap();
+    let address = symbols
+        .lines()
+        .find(|line| line.ends_with(" t add"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let command = format!("b *0x{address} if $rsi == 2");
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "run",
+            &command,
+            "continue",
+            "print/d $rsi",
+            "continue",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "$rsi = 2");
+    assert_eq!(out.matches("ブレークポイントで停止:").count(), 1, "{out}");
+    assert_contains(&out, "code=0");
 }

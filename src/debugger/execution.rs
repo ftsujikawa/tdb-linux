@@ -185,7 +185,9 @@ impl Debugger {
                     // `nexti`/`up`/`next` などが内部で使う一時ブレークポイントは
                     // `bp_ids` に登録されない。ユーザーが設置した本物の
                     // ブレークポイントだけを「停止」として扱う。
-                    if self.bp_ids.values().any(|&a| a == bp_addr) {
+                    if self.bp_ids.values().any(|&a| a == bp_addr)
+                        && self.breakpoint_condition_matches(bp_addr)?
+                    {
                         Ok(StepStop::Breakpoint(bp_addr))
                     } else {
                         Ok(StepStop::Other(bp_addr))
@@ -565,6 +567,24 @@ impl Debugger {
                                 return Ok(());
                             }
                             ptrace::cont(pid, None)?;
+                            continue;
+                        }
+                        if self.skip_target != Some(bp_addr)
+                            && !self.breakpoint_condition_matches(bp_addr)?
+                        {
+                            // Preserve faults, exits, and watchpoints encountered while
+                            // executing the instruction hidden by a false condition.
+                            let status = self.single_step_raw()?;
+                            if matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP))
+                                && is_single_step_trap(pid)
+                            {
+                                if let Some(msg) = self.check_watchpoint_hit()? {
+                                    return self.report_watchpoint(msg);
+                                }
+                                ptrace::cont(pid, None)?;
+                            } else {
+                                initial_status = Some(status);
+                            }
                             continue;
                         }
                         let sym = self.symbol_at(bp_addr);

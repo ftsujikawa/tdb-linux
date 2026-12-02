@@ -191,7 +191,10 @@ pub fn st_low64(fpregs: &FpRegs, i: usize) -> u64 {
 pub fn set_st_bytes(fpregs: &mut FpRegs, i: usize, bytes: &[u8; 10]) {
     let mut full = [0u8; 16];
     full[..10].copy_from_slice(bytes);
-    for (w, chunk) in fpregs.st_space[i * 4..i * 4 + 4].iter_mut().zip(full.chunks_exact(4)) {
+    for (w, chunk) in fpregs.st_space[i * 4..i * 4 + 4]
+        .iter_mut()
+        .zip(full.chunks_exact(4))
+    {
         *w = u32::from_ne_bytes(chunk.try_into().unwrap());
     }
 }
@@ -228,7 +231,11 @@ fn decode_x87_extended(bytes: &[u8; 10]) -> f64 {
     }
     // 仮数の bit63 が明示的な整数部ビット(暗黙の1ビットではない)。
     let value = (mantissa as f64) * 2f64.powi(exponent - 16383 - 63);
-    if sign == 1 { -value } else { value }
+    if sign == 1 {
+        -value
+    } else {
+        value
+    }
 }
 
 /// `xmm_space` から `u32` 4個(16バイト)分の xmm レジスタ `i` (0-15) の
@@ -256,7 +263,10 @@ pub fn xmm_low64(fpregs: &FpRegs, i: usize) -> u64 {
 pub fn set_xmm_low64(fpregs: &mut FpRegs, i: usize, val: u64) {
     let mut bytes = [0u8; 16];
     bytes[0..8].copy_from_slice(&val.to_le_bytes());
-    for (w, chunk) in fpregs.xmm_space[i * 4..i * 4 + 4].iter_mut().zip(bytes.chunks_exact(4)) {
+    for (w, chunk) in fpregs.xmm_space[i * 4..i * 4 + 4]
+        .iter_mut()
+        .zip(bytes.chunks_exact(4))
+    {
         *w = u32::from_ne_bytes(chunk.try_into().unwrap());
     }
 }

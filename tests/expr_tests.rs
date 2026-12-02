@@ -164,7 +164,10 @@ fn print_array_variable_is_formatted() {
     let mut session = spawn_in_main_after_add_call();
     session.send(&["print sa"]);
     let out = session.sync();
-    assert_contains(&out, "sa = {{a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}}");
+    assert_contains(
+        &out,
+        "sa = {{a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}}",
+    );
 
     session.send(&["quit"]);
     session.finish();
@@ -276,7 +279,10 @@ fn set_print_elements_limits_array_output() {
 
     session.send(&["set print elements unlimited", "print sa"]);
     let out2 = session.sync();
-    assert_contains(&out2, "sa = {{a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}}");
+    assert_contains(
+        &out2,
+        "sa = {{a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}}",
+    );
 
     session.send(&["quit"]);
     session.finish();
@@ -318,9 +324,20 @@ fn examine_memory_dumps_hex_bytes() {
     let mut session = spawn_in_main_after_add_call();
     session.send(&["x/8 $rsp"]);
     let out = session.sync();
-    let dump_line = out.lines().find(|l| l.trim_start().starts_with("0x") && l.contains(':')).unwrap();
-    let hex_bytes = dump_line.split(':').nth(1).unwrap().split_whitespace().count();
-    assert_eq!(hex_bytes, 8, "expected 8 hex bytes in dump line: {dump_line}");
+    let dump_line = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("0x") && l.contains(':'))
+        .unwrap();
+    let hex_bytes = dump_line
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .count();
+    assert_eq!(
+        hex_bytes, 8,
+        "expected 8 hex bytes in dump line: {dump_line}"
+    );
 
     session.send(&["quit"]);
     session.finish();
@@ -610,4 +627,42 @@ fn invalid_arithmetic_reports_errors_and_allows_the_next_expression() {
     );
     assert_count(&out, "Error:", 3);
     assert_contains(&out, "2 + 3 = 5");
+}
+
+#[test]
+fn comparisons_and_logical_operators_follow_c_precedence_and_short_circuit() {
+    let target = target_hello();
+    let expressions = [
+        ("2 == 2", 1),
+        ("2 != 2", 0),
+        ("1 < 2", 1),
+        ("2 <= 2", 1),
+        ("3 > 2", 1),
+        ("3 >= 4", 0),
+        ("!0", 1),
+        ("!0.5", 0),
+        ("0.5 && 2", 1),
+        ("0 || -2", 1),
+        ("1 || missing", 1),
+        ("0 && (1 / 0)", 0),
+        ("1 || *0", 1),
+        ("1 || 0 && 0", 1),
+        ("1 + 2 < 4 == 1", 1),
+        ("2 & 1 == 0", 0),
+        ("9007199254740993 == 9007199254740992", 0),
+        ("1 < 1.5", 1),
+        ("-2 < -1", 1),
+        ("1 << 2 >= 4", 1),
+    ];
+    let commands: Vec<String> = expressions
+        .iter()
+        .map(|(expr, _)| format!("print {expr}"))
+        .chain(std::iter::once("quit".into()))
+        .collect();
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    let out = run_script(&target, &[], &commands);
+    for (expr, expected) in expressions {
+        assert_contains(&out, &format!("{expr} = 0x{expected:016x} ({expected})"));
+    }
+    assert_not_contains(&out, "エラー:");
 }

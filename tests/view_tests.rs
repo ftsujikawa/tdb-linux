@@ -11,7 +11,11 @@ use support::*;
 #[test]
 fn backtrace_shows_frames_with_offset_and_source_location() {
     let target = target_hello();
-    let out = run_script(&target, &[], &["break add", "run", "continue", "backtrace", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["break add", "run", "continue", "backtrace", "quit"],
+    );
 
     assert_contains(&out, "#0  0x");
     assert_contains(&out, "in add+0x");
@@ -59,7 +63,10 @@ fn list_by_function_name_shows_ten_line_window() {
             t.chars().next().is_some_and(|c| c.is_ascii_digit())
         })
         .count();
-    assert_eq!(line_count, 10, "expected exactly 10 listed source lines\n{out}");
+    assert_eq!(
+        line_count, 10,
+        "expected exactly 10 listed source lines\n{out}"
+    );
 }
 
 /// TC-VIEW-06: `list <file>:<line>` はファイル冒頭付近を指定した場合、
@@ -111,9 +118,15 @@ fn breakpoint_stop_without_debug_info_falls_back_to_disassembly() {
 #[test]
 fn info_registers_shows_all_register_groups() {
     let target = target_hello();
-    let out = run_script(&target, &[], &["break add", "run", "continue", "info registers", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["break add", "run", "continue", "info registers", "quit"],
+    );
 
-    for field in ["rax", "rip", "eflags", "orig_rax", "cs", "fs_base", "gs_base", "st0", "xmm0", "mxcsr"] {
+    for field in [
+        "rax", "rip", "eflags", "orig_rax", "cs", "fs_base", "gs_base", "st0", "xmm0", "mxcsr",
+    ] {
         assert_contains(&out, field);
     }
 }

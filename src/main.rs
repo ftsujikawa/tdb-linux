@@ -19,7 +19,9 @@ use std::path::PathBuf;
 /// 英語、それ以外(未設定含む)は日本語をデフォルトにする(このツールは
 /// 元々日本語ユーザー向けのため)。`lang` コマンドで実行中に切り替えられる。
 fn detect_initial_locale() -> &'static str {
-    let env_lang = std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default();
+    let env_lang = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default();
     if env_lang.to_ascii_lowercase().starts_with("en") {
         "en"
     } else {

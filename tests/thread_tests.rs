@@ -16,17 +16,38 @@ use support::*;
 #[test]
 fn info_threads_lists_threads_with_single_focus_marker() {
     let target = target_thread();
-    let out = run_script(&target, &[], &["break worker", "run", "continue", "info threads", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["break worker", "run", "continue", "info threads", "quit"],
+    );
 
     assert_contains(&out, "in worker+0x");
     assert_contains(&out, "thread_target.c:23");
 
-    let focus_marker_lines = out.lines().filter(|l| l.trim_start().starts_with('*')).count();
-    assert_eq!(focus_marker_lines, 1, "expected exactly one focused thread line\n{out}");
+    let focus_marker_lines = out
+        .lines()
+        .filter(|l| l.trim_start().starts_with('*'))
+        .count();
+    assert_eq!(
+        focus_marker_lines, 1,
+        "expected exactly one focused thread line\n{out}"
+    );
 
     // メインスレッド + ワーカー2つで、番号付きの行が複数存在する。
-    let numbered_lines = out.lines().filter(|l| l.trim_start().chars().next().is_some_and(|c| c.is_ascii_digit())).count();
-    assert!(numbered_lines >= 2, "expected at least 2 thread entries\n{out}");
+    let numbered_lines = out
+        .lines()
+        .filter(|l| {
+            l.trim_start()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+        })
+        .count();
+    assert!(
+        numbered_lines >= 2,
+        "expected at least 2 thread entries\n{out}"
+    );
 }
 
 /// `info threads` の出力から、`*` が付いた(フォーカス中の)スレッド番号を
@@ -35,7 +56,13 @@ fn focused_thread_id(info_threads_output: &str) -> String {
     info_threads_output
         .lines()
         .find(|l| l.trim_start().starts_with('*'))
-        .and_then(|l| l.trim_start().trim_start_matches('*').trim().split(':').next())
+        .and_then(|l| {
+            l.trim_start()
+                .trim_start_matches('*')
+                .trim()
+                .split(':')
+                .next()
+        })
         .expect("could not find focused thread id in info threads output")
         .to_string()
 }
@@ -67,9 +94,17 @@ fn thread_switch_to_currently_stopped_thread_succeeds() {
 /// `info threads` の出力から、位置表示が `(?)`(= 現在 ptrace 停止中でなく
 /// バックグラウンドで動作中)になっている行の番号を1つ取り出す。
 fn a_background_thread_id(info_threads_output: &str) -> Option<String> {
-    info_threads_output.lines().find(|l| l.contains("(?)")).and_then(|l| {
-        l.trim_start().trim_start_matches('*').trim().split(':').next().map(str::to_string)
-    })
+    info_threads_output
+        .lines()
+        .find(|l| l.contains("(?)"))
+        .and_then(|l| {
+            l.trim_start()
+                .trim_start_matches('*')
+                .trim()
+                .split(':')
+                .next()
+                .map(str::to_string)
+        })
 }
 
 /// TC-THR-04 (異常系): バックグラウンドで動作中(停止していない)スレッド
@@ -190,7 +225,19 @@ fn lock_currently_stopped_thread_then_unlock() {
 #[test]
 fn fork_child_process_is_tracked_and_reported_on_exit() {
     let target = target_fork();
-    let out = run_script(&target, &[], &["break work", "run", "continue", "continue", "info threads", "continue", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "break work",
+            "run",
+            "continue",
+            "continue",
+            "info threads",
+            "continue",
+            "quit",
+        ],
+    );
 
     assert_contains(&out, "[プロセス]");
     assert_contains(&out, "が終了しました (code=0)]");

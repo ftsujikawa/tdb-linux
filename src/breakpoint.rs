@@ -9,6 +9,7 @@ const INT3: u8 = 0xCC;
 pub struct Breakpoint {
     pub addr: u64,
     pub enabled: bool,
+    pub condition: Option<String>,
     orig_byte: u8,
 }
 
@@ -17,6 +18,7 @@ impl Breakpoint {
         Breakpoint {
             addr,
             enabled: false,
+            condition: None,
             orig_byte: 0,
         }
     }

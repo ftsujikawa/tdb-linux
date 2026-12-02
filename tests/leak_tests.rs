@@ -17,7 +17,11 @@ use support::*;
 #[test]
 fn leak_on_tracks_allocations_without_crashing() {
     let target = target_leak();
-    let out = run_script(&target, &[], &["leak on", "run", "continue", "leak", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["leak on", "run", "continue", "leak", "quit"],
+    );
 
     assert_contains(&out, "メモリリーク追跡: on");
     assert_contains(&out, "確保: ");
@@ -32,7 +36,11 @@ fn leak_on_tracks_allocations_without_crashing() {
 #[test]
 fn leaks_lists_the_two_intentional_leaks_with_source_location() {
     let target = target_leak();
-    let out = run_script(&target, &[], &["leak on", "run", "continue", "leaks", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &["leak on", "run", "continue", "leaks", "quit"],
+    );
 
     assert_contains(&out, "未解放のヒープ確保:");
     assert_contains(&out, "200 バイト  確保元: malloc (");

@@ -1,3 +1,4 @@
+use super::locations::VariableLocation;
 use super::{parse_addr, source_path_matches, Debugger};
 use crate::disasm;
 use crate::dwarf_info;
@@ -141,7 +142,7 @@ impl Debugger {
     /// 決めるのに使う)。
     pub fn read_variable_typed(&self, name: &str) -> Result<(expr::Value, bool)> {
         let (addr, var) = self.resolve_variable(name)?;
-        let value = self.read_typed_value(addr, &var.ty)?;
+        let value = self.read_typed_value(&addr, &var.ty)?;
         Ok((value, var.is_pointer))
     }
 
@@ -150,7 +151,7 @@ impl Debugger {
     /// (`set print pretty`/`set print elements` の対象)。
     pub fn read_for_print(&self, name: &str) -> Result<expr::PrintResult> {
         let (addr, var) = self.resolve_variable(name)?;
-        self.read_print_value(addr, &var.ty, var.is_pointer)
+        self.read_print_value(&addr, &var.ty, var.is_pointer)
     }
 
     /// `print &name` 専用。`name` の実体アドレスを、その「〜へのポインタ」
@@ -165,7 +166,7 @@ impl Debugger {
             type_name: ptr_ty.type_name(),
         };
         Ok(expr::PrintResult::Value(
-            expr::Value::Int(addr as i64),
+            expr::Value::Int(addr.address()? as i64),
             Some(hint),
         ))
     }
@@ -183,7 +184,7 @@ impl Debugger {
             dwarf_info::TypeInfo::Pointer { pointee } => pointee.as_ref(),
             _ => bail!("{}", t!("dbg.deref_not_pointer", name = name)),
         };
-        let ptr_value = self.read_typed_value(addr, &var.ty)?;
+        let ptr_value = self.read_typed_value(&addr, &var.ty)?;
         let target_addr = ptr_value.as_i64() as u64;
         let is_pointer = matches!(pointee, dwarf_info::TypeInfo::Pointer { .. });
         self.read_print_value(target_addr, pointee, is_pointer)
@@ -207,7 +208,6 @@ impl Debugger {
             println!("{}", t!("dbg.no_pc_function_info"));
             return Ok(());
         };
-        let frame_base = self.eval_frame_base(&sub.frame_base, &regs)?;
         let mut any = false;
         for var in &sub.variables {
             if var.is_param != want_params {
@@ -215,7 +215,7 @@ impl Debugger {
             }
             any = true;
             match self
-                .eval_location(&var.location, frame_base, &regs)
+                .eval_location(&var.location, Some(&sub.frame_base), &regs)
                 .and_then(|addr| self.format_var_value(var, addr))
             {
                 Ok(s) => println!("{} = {}", var.name, s),
@@ -243,10 +243,9 @@ impl Debugger {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
         for var in globals {
-            // グローバル変数の位置式 (通常 DW_OP_addr) は frame_base を
-            // 使わないため 0 を渡す。
+            // グローバル変数には関数のフレームベースを渡さない。
             match self
-                .eval_location(&var.location, 0, &regs)
+                .eval_location(&var.location, None, &regs)
                 .and_then(|addr| self.format_var_value(var, addr))
             {
                 Ok(s) => println!("{} = {}", var.name, s),
@@ -262,14 +261,18 @@ impl Debugger {
     /// `show locals`/`show args`/`show globals` で使う、1つの変数の表示
     /// 文字列を組み立てる(`print` と同じ表示ルール: `pretty on` なら
     /// 型情報付き)。
-    fn format_var_value(&self, var: &dwarf_info::VarInfo, addr: u64) -> Result<String> {
+    fn format_var_value(
+        &self,
+        var: &dwarf_info::VarInfo,
+        addr: VariableLocation,
+    ) -> Result<String> {
         if matches!(
             var.ty,
             dwarf_info::TypeInfo::Struct { .. } | dwarf_info::TypeInfo::Array { .. }
         ) {
-            return Ok(self.format_value_by_type(addr, &var.ty, 0));
+            return Ok(self.format_value_by_type(&addr, &var.ty, 0));
         }
-        let value = self.read_typed_value(addr, &var.ty)?;
+        let value = self.read_typed_value(&addr, &var.ty)?;
         Ok(match value {
             expr::Value::Float(f) if self.print_pretty => format!("({}){}", var.ty.type_name(), f),
             expr::Value::Float(f) => f.to_string(),
@@ -288,11 +291,17 @@ impl Debugger {
     /// `(型名)値` 形式(`pretty on` の場合のみ)に整形する。
     /// `format_struct_value`/`format_array_value` の要素・メンバの表示に
     /// 共通で使う。
-    fn format_value_by_type(&self, addr: u64, ty: &dwarf_info::TypeInfo, depth: usize) -> String {
+    fn format_value_by_type(
+        &self,
+        addr: impl Into<VariableLocation>,
+        ty: &dwarf_info::TypeInfo,
+        depth: usize,
+    ) -> String {
+        let addr = addr.into();
         match ty {
-            dwarf_info::TypeInfo::Struct { .. } => self.format_struct_value(addr, ty, depth),
-            dwarf_info::TypeInfo::Array { .. } => self.format_array_value(addr, ty, depth),
-            dwarf_info::TypeInfo::Pointer { .. } => match self.read_typed_value(addr, ty) {
+            dwarf_info::TypeInfo::Struct { .. } => self.format_struct_value(&addr, ty, depth),
+            dwarf_info::TypeInfo::Array { .. } => self.format_array_value(&addr, ty, depth),
+            dwarf_info::TypeInfo::Pointer { .. } => match self.read_typed_value(&addr, ty) {
                 Ok(v) => {
                     let s = format!("{:#x}", v.as_i64() as u64);
                     if self.print_pretty {
@@ -303,7 +312,7 @@ impl Debugger {
                 }
                 Err(_) => "?".to_string(),
             },
-            _ => match self.read_typed_value(addr, ty) {
+            _ => match self.read_typed_value(&addr, ty) {
                 Ok(expr::Value::Float(f)) => {
                     if self.print_pretty {
                         format!("({}){}", ty.type_name(), f)
@@ -328,7 +337,12 @@ impl Debugger {
     /// 辿らずアドレスの16進表示のみ行う(GDB の既定動作と同様)。ネストした
     /// 構造体・配列は再帰的にフォーマットする(型解決自体が
     /// `MAX_TYPE_DEPTH` で打ち切られているため、無限再帰にはならない)。
-    fn format_struct_value(&self, addr: u64, ty: &dwarf_info::TypeInfo, depth: usize) -> String {
+    fn format_struct_value(
+        &self,
+        addr: &VariableLocation,
+        ty: &dwarf_info::TypeInfo,
+        depth: usize,
+    ) -> String {
         let members = match ty {
             dwarf_info::TypeInfo::Struct { members, .. } => members,
             _ => return "?".to_string(),
@@ -336,8 +350,10 @@ impl Debugger {
         let max = self.print_elements.unwrap_or(usize::MAX);
         let mut parts = Vec::new();
         for m in members.iter().take(max) {
-            let member_addr = addr + m.offset;
-            let value_str = self.format_value_by_type(member_addr, &m.ty, depth + 1);
+            let value_str = addr
+                .offset(m.offset)
+                .map(|member| self.format_value_by_type(member, &m.ty, depth + 1))
+                .unwrap_or_else(|_| "?".into());
             parts.push(format!("{} = {}", m.name, value_str));
         }
         if members.len() > max {
@@ -361,7 +377,12 @@ impl Debugger {
     /// 配列の値を `{1, 2, 3}` の形式(`set print pretty on` なら複数行
     /// インデント表示)でフォーマットする。要素数は `set print elements`
     /// で打ち切る。要素が構造体/配列ならネストして再帰的にフォーマットする。
-    fn format_array_value(&self, addr: u64, ty: &dwarf_info::TypeInfo, depth: usize) -> String {
+    fn format_array_value(
+        &self,
+        addr: &VariableLocation,
+        ty: &dwarf_info::TypeInfo,
+        depth: usize,
+    ) -> String {
         let (element, count) = match ty {
             dwarf_info::TypeInfo::Array { element, count } => (element.as_ref(), *count),
             _ => return "?".to_string(),
@@ -372,8 +393,12 @@ impl Debugger {
         let elem_size = element.byte_size().max(1);
         let mut parts = Vec::new();
         for i in 0..shown {
-            let elem_addr = addr + i * elem_size;
-            parts.push(self.format_value_by_type(elem_addr, element, depth + 1));
+            parts.push(
+                i.checked_mul(elem_size)
+                    .and_then(|offset| addr.offset(offset).ok())
+                    .map(|element_addr| self.format_value_by_type(element_addr, element, depth + 1))
+                    .unwrap_or_else(|| "?".into()),
+            );
         }
         if total > shown {
             parts.push("...".to_string());
@@ -401,13 +426,13 @@ impl Debugger {
     /// (代入する式の値が浮動小数点数であれば、その場合は切り捨てる)。
     pub fn write_variable(&self, name: &str, value: expr::Value) -> Result<()> {
         let (addr, var) = self.resolve_variable(name)?;
-        self.write_typed_value(addr, &var.ty, value)
+        self.write_typed_value(&addr, &var.ty, value)
     }
 
     /// ローカル変数/仮引数 `name` の実体アドレスを返す。式の `&x` (アドレス
     /// 取得演算子) から呼ばれる。
     pub fn variable_address(&self, name: &str) -> Result<u64> {
-        Ok(self.resolve_variable(name)?.0)
+        self.resolve_variable(name)?.0.address()
     }
 
     /// `base_name->field1[i]->field2...` を評価する。`base_name` は
@@ -449,19 +474,20 @@ impl Debugger {
 
     fn read_print_value(
         &self,
-        addr: u64,
+        addr: impl Into<VariableLocation>,
         ty: &dwarf_info::TypeInfo,
         is_pointer: bool,
     ) -> Result<expr::PrintResult> {
+        let addr = addr.into();
         if matches!(
             ty,
             dwarf_info::TypeInfo::Struct { .. } | dwarf_info::TypeInfo::Array { .. }
         ) {
             return Ok(expr::PrintResult::Text(
-                self.format_value_by_type(addr, ty, 0),
+                self.format_value_by_type(&addr, ty, 0),
             ));
         }
-        let value = self.read_typed_value(addr, ty)?;
+        let value = self.read_typed_value(&addr, ty)?;
         let hint = expr::TypeHint {
             is_pointer,
             type_name: ty.type_name(),
@@ -476,7 +502,7 @@ impl Debugger {
         &self,
         base_name: &str,
         steps: &[expr::ChainStep],
-    ) -> Result<(u64, dwarf_info::TypeInfo)> {
+    ) -> Result<(VariableLocation, dwarf_info::TypeInfo)> {
         if steps.is_empty() {
             bail!("{}", t!("dbg.chain_empty"));
         }
@@ -492,7 +518,8 @@ impl Debugger {
         for (i, step) in steps.iter().enumerate() {
             let (step_addr, step_ty) = match step {
                 expr::ChainStep::Field(field) => {
-                    let (struct_addr, struct_ty) = self.deref_if_pointer(cur_addr, &cur_ty)?;
+                    let (struct_addr, struct_ty) =
+                        self.deref_if_pointer(cur_addr.clone(), &cur_ty)?;
                     let members = match &struct_ty {
                         dwarf_info::TypeInfo::Struct { members, .. } => members,
                         _ => bail!(
@@ -504,17 +531,17 @@ impl Debugger {
                         .iter()
                         .find(|m| &m.name == field)
                         .ok_or_else(|| anyhow!("{}", t!("dbg.member_not_found", field = field)))?;
-                    (struct_addr + m.offset, m.ty.clone())
+                    (struct_addr.offset(m.offset)?, m.ty.clone())
                 }
                 expr::ChainStep::Index(idx) => {
                     let (base_addr, element_ty) = match &cur_ty {
                         dwarf_info::TypeInfo::Array { element, .. } => {
-                            (cur_addr, (**element).clone())
+                            (cur_addr.clone(), (**element).clone())
                         }
                         dwarf_info::TypeInfo::Pointer { pointee } => {
-                            let bytes = self.read_mem(cur_addr, 8)?;
+                            let bytes = self.read_location(&cur_addr, 8)?;
                             let base = u64::from_ne_bytes(bytes.try_into().unwrap());
-                            (base, (**pointee).clone())
+                            (VariableLocation::from(base), (**pointee).clone())
                         }
                         _ => bail!(
                             "{}",
@@ -522,8 +549,12 @@ impl Debugger {
                         ),
                     };
                     let elem_size = element_ty.byte_size().max(1);
-                    let elem_addr =
-                        (base_addr as i64).wrapping_add(idx.wrapping_mul(elem_size as i64)) as u64;
+                    let offset = idx.wrapping_mul(elem_size as i64);
+                    let elem_addr = if offset < 0 {
+                        VariableLocation::from(base_addr.address()?.wrapping_add_signed(offset))
+                    } else {
+                        base_addr.offset(offset as u64)?
+                    };
                     (elem_addr, element_ty)
                 }
             };
@@ -545,14 +576,14 @@ impl Debugger {
     /// `(addr, ty)` をそのまま返す(構造体を値として直接指している場合)。
     fn deref_if_pointer(
         &self,
-        addr: u64,
+        addr: VariableLocation,
         ty: &dwarf_info::TypeInfo,
-    ) -> Result<(u64, dwarf_info::TypeInfo)> {
+    ) -> Result<(VariableLocation, dwarf_info::TypeInfo)> {
         match ty {
             dwarf_info::TypeInfo::Pointer { pointee } => {
-                let bytes = self.read_mem(addr, 8)?;
+                let bytes = self.read_location(&addr, 8)?;
                 let ptr_val = u64::from_ne_bytes(bytes.try_into().unwrap());
-                Ok((ptr_val, (**pointee).clone()))
+                Ok((VariableLocation::from(ptr_val), (**pointee).clone()))
             }
             other => Ok((addr, other.clone())),
         }
@@ -561,7 +592,12 @@ impl Debugger {
     /// `addr` にある値を `ty` に従って読み取る。構造体そのもの/不明な型は
     /// 先頭8バイトを整数として返す(値としての表示や、それ以上のメンバ
     /// アクセスの連鎖には対応しない)。
-    fn read_typed_value(&self, addr: u64, ty: &dwarf_info::TypeInfo) -> Result<expr::Value> {
+    fn read_typed_value(
+        &self,
+        addr: impl Into<VariableLocation>,
+        ty: &dwarf_info::TypeInfo,
+    ) -> Result<expr::Value> {
+        let addr = addr.into();
         const DW_ATE_FLOAT: u8 = 0x04;
         const DW_ATE_SIGNED: u8 = 0x05;
         const DW_ATE_SIGNED_CHAR: u8 = 0x06;
@@ -573,7 +609,7 @@ impl Debugger {
                 ..
             } => {
                 let size = (*byte_size as usize).clamp(1, 8);
-                let bytes = self.read_mem(addr, size)?;
+                let bytes = self.read_location(&addr, size)?;
                 if *encoding == DW_ATE_FLOAT {
                     let f = if size == 4 {
                         let mut buf = [0u8; 4];
@@ -602,7 +638,7 @@ impl Debugger {
             | dwarf_info::TypeInfo::Struct { .. }
             | dwarf_info::TypeInfo::Array { .. }
             | dwarf_info::TypeInfo::Unknown => {
-                let bytes = self.read_mem(addr, 8)?;
+                let bytes = self.read_location(&addr, 8)?;
                 Ok(expr::Value::Int(i64::from_ne_bytes(
                     bytes.try_into().unwrap(),
                 )))
@@ -616,10 +652,11 @@ impl Debugger {
     /// そのもの/不明な型への書き込みは対応していない。
     fn write_typed_value(
         &self,
-        addr: u64,
+        addr: impl Into<VariableLocation>,
         ty: &dwarf_info::TypeInfo,
         value: expr::Value,
     ) -> Result<()> {
+        let addr = addr.into();
         const DW_ATE_FLOAT: u8 = 0x04;
         match ty {
             dwarf_info::TypeInfo::Base {
@@ -637,10 +674,10 @@ impl Debugger {
                 } else {
                     value.as_i64().to_ne_bytes()[..size].to_vec()
                 };
-                self.write_mem(addr, &bytes)
+                self.write_location(&addr, &bytes)
             }
             dwarf_info::TypeInfo::Pointer { .. } => {
-                self.write_mem(addr, &value.as_i64().to_ne_bytes())
+                self.write_location(&addr, &value.as_i64().to_ne_bytes())
             }
             dwarf_info::TypeInfo::Struct { .. }
             | dwarf_info::TypeInfo::Array { .. }
@@ -650,8 +687,11 @@ impl Debugger {
         }
     }
 
-    /// 変数名を現在の PC のスコープで解決し、(アドレス, 変数情報) を返す。
-    pub(super) fn resolve_variable(&self, name: &str) -> Result<(u64, dwarf_info::VarInfo)> {
+    /// 変数名を現在の PC のスコープで解決し、(場所記述, 変数情報) を返す。
+    pub(super) fn resolve_variable(
+        &self,
+        name: &str,
+    ) -> Result<(VariableLocation, dwarf_info::VarInfo)> {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
         let link_pc = regs.rip.wrapping_sub(self.load_bias);
@@ -659,99 +699,8 @@ impl Debugger {
             .dwarf
             .find_variable(link_pc, name)
             .ok_or_else(|| anyhow!("{}", t!("dbg.var_not_found", name = name)))?;
-        let frame_base = self.eval_frame_base(&sub.frame_base, &regs)?;
-        let addr = self.eval_location(&var.location, frame_base, &regs)?;
+        let addr = self.eval_location(&var.location, Some(&sub.frame_base), &regs)?;
         Ok((addr, var.clone()))
-    }
-
-    /// `DW_AT_frame_base` の DWARF 式を評価してフレームベースアドレスを得る。
-    /// `DW_OP_call_frame_cfa` は CFI を読まず、`push rbp; mov rbp,rsp` という
-    /// 典型的なプロローグを前提に `rbp+16` で近似する
-    /// (`backtrace`/`up` の rbp チェイン前提と同じ簡略化)。
-    fn eval_frame_base(&self, expr: &[u8], regs: &registers::Regs) -> Result<u64> {
-        if expr.is_empty() {
-            bail!("{}", t!("dbg.no_frame_base"));
-        }
-        match expr[0] {
-            0x9c => Ok(regs.rbp.wrapping_add(16)),
-            op @ 0x70..=0x8f => {
-                let offset = dwarf_info::read_sleb128(&expr[1..])
-                    .ok_or_else(|| anyhow!("{}", t!("dbg.frame_base_parse_failed")))?;
-                let reg_val = self.dwarf_reg_value(op - 0x70, regs)?;
-                Ok((reg_val as i64).wrapping_add(offset) as u64)
-            }
-            op => bail!(
-                "{}",
-                t!("dbg.unsupported_frame_base_expr", op = format!("{:#x}", op))
-            ),
-        }
-    }
-
-    /// 変数の `DW_AT_location` (DWARF 式) を評価してメモリアドレスを得る。
-    /// `DW_OP_fbreg`(frame_base 相対)、`DW_OP_addr`(絶対アドレス、グローバル
-    /// 変数用)、`DW_OP_bregN`(レジスタ相対)に対応する。
-    pub(super) fn eval_location(
-        &self,
-        expr: &[u8],
-        frame_base: u64,
-        regs: &registers::Regs,
-    ) -> Result<u64> {
-        if expr.is_empty() {
-            bail!("{}", t!("dbg.no_var_location"));
-        }
-        match expr[0] {
-            0x91 => {
-                let offset = dwarf_info::read_sleb128(&expr[1..])
-                    .ok_or_else(|| anyhow!("{}", t!("dbg.var_expr_parse_failed")))?;
-                Ok((frame_base as i64).wrapping_add(offset) as u64)
-            }
-            0x03 => {
-                if expr.len() < 9 {
-                    bail!("{}", t!("dbg.dw_op_addr_missing_operand"));
-                }
-                let addr = u64::from_le_bytes(expr[1..9].try_into().unwrap());
-                Ok(self.runtime_addr(addr))
-            }
-            op @ 0x70..=0x8f => {
-                let offset = dwarf_info::read_sleb128(&expr[1..])
-                    .ok_or_else(|| anyhow!("{}", t!("dbg.var_expr_parse_failed")))?;
-                let reg_val = self.dwarf_reg_value(op - 0x70, regs)?;
-                Ok((reg_val as i64).wrapping_add(offset) as u64)
-            }
-            op => bail!(
-                "{}",
-                t!(
-                    "dbg.unsupported_var_location_expr",
-                    op = format!("{:#x}", op)
-                )
-            ),
-        }
-    }
-
-    /// DWARF (x86-64 System V ABI) のレジスタ番号からレジスタ値を取得する。
-    fn dwarf_reg_value(&self, dwarf_reg: u8, regs: &registers::Regs) -> Result<u64> {
-        let name = match dwarf_reg {
-            0 => "rax",
-            1 => "rdx",
-            2 => "rcx",
-            3 => "rbx",
-            4 => "rsi",
-            5 => "rdi",
-            6 => "rbp",
-            7 => "rsp",
-            8 => "r8",
-            9 => "r9",
-            10 => "r10",
-            11 => "r11",
-            12 => "r12",
-            13 => "r13",
-            14 => "r14",
-            15 => "r15",
-            16 => "rip",
-            other => bail!("{}", t!("dbg.unsupported_dwarf_reg", other = other)),
-        };
-        registers::get_by_name(regs, name)
-            .ok_or_else(|| anyhow!("{}", t!("dbg.reg_get_failed", name = name)))
     }
 
     pub fn read_mem(&self, addr: u64, len: usize) -> Result<Vec<u8>> {

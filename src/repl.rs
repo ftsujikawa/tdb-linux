@@ -15,7 +15,11 @@ lrlex_mod!("command.l");
 fn tokenize_command(line: &str) -> Vec<&str> {
     let lexerdef = command_l::lexerdef();
     let lexer = lexerdef.lexer(line);
-    lexer.iter().filter_map(Result::ok).map(|lexeme| lexer.span_str(lexeme.span())).collect()
+    lexer
+        .iter()
+        .filter_map(Result::ok)
+        .map(|lexeme| lexer.span_str(lexeme.span()))
+        .collect()
 }
 
 pub fn run_repl(mut dbg: Debugger) {
@@ -59,7 +63,15 @@ fn dispatch(dbg: &mut Debugger, line: &str) -> bool {
     let result = match cmd {
         "run" | "r" => dbg.start(),
         "break" | "b" => match rest.first() {
-            Some(spec) => dbg.break_at_spec(spec),
+            Some(spec) => {
+                if rest.len() == 1 {
+                    dbg.break_at_spec(spec)
+                } else if rest.get(1) == Some(&"if") && rest.len() > 2 {
+                    dbg.break_at_spec_with_condition(spec, Some(&rest[2..].join(" ")))
+                } else {
+                    Err(anyhow::anyhow!("{}", t!("repl.usage_break")))
+                }
+            }
             None => {
                 println!("{}", t!("repl.usage_break"));
                 Ok(())
@@ -81,7 +93,9 @@ fn dispatch(dbg: &mut Debugger, line: &str) -> bool {
                 Ok(())
             }
         },
-        "thread" if rest.first().copied() == Some("apply") && rest.get(1).copied() == Some("all") => {
+        "thread"
+            if rest.first().copied() == Some("apply") && rest.get(1).copied() == Some("all") =>
+        {
             if rest.len() <= 2 {
                 println!("{}", t!("repl.usage_thread_apply_all"));
                 Ok(())
@@ -155,11 +169,16 @@ fn dispatch(dbg: &mut Debugger, line: &str) -> bool {
             Ok(())
         }
         "print" | "p" => handle_print(dbg, None, &rest),
-        other if other.starts_with("print/") => handle_print(dbg, Some(&other["print/".len()..]), &rest),
+        other if other.starts_with("print/") => {
+            handle_print(dbg, Some(&other["print/".len()..]), &rest)
+        }
         other if other.starts_with("p/") => handle_print(dbg, Some(&other["p/".len()..]), &rest),
         "show" => match rest.first().copied() {
             Some("print") => {
-                println!("print pretty: {}", if dbg.print_pretty() { "on" } else { "off" });
+                println!(
+                    "print pretty: {}",
+                    if dbg.print_pretty() { "on" } else { "off" }
+                );
                 match dbg.print_elements() {
                     Some(n) => println!("print elements: {}", n),
                     None => println!("print elements: unlimited"),
@@ -246,7 +265,10 @@ fn thread_apply_all(dbg: &mut Debugger, sub_cmd: &str) -> bool {
                     return false;
                 }
             }
-            Err(e) => println!("{}", t!("repl.thread_apply_skip", id = id, err = format!("{:#}", e))),
+            Err(e) => println!(
+                "{}",
+                t!("repl.thread_apply_skip", id = id, err = format!("{:#}", e))
+            ),
         }
     }
     dbg.restore_focus(saved);
@@ -302,7 +324,15 @@ fn handle_print(dbg: &mut Debugger, fmt: Option<&str>, rest: &[&str]) -> anyhow:
                 'x' => println!("{} = {:#x}", text, i as u64),
                 'o' => {
                     let u = i as u64;
-                    println!("{} = {}", text, if u == 0 { "0".to_string() } else { format!("0{:o}", u) });
+                    println!(
+                        "{} = {}",
+                        text,
+                        if u == 0 {
+                            "0".to_string()
+                        } else {
+                            format!("0{:o}", u)
+                        }
+                    );
                 }
                 't' => println!("{} = {:b}", text, i as u64),
                 'd' | 'i' => println!("{} = {}", text, i),
@@ -370,8 +400,9 @@ fn handle_set_print(dbg: &mut Debugger, rest: &[&str]) -> anyhow::Result<()> {
             Ok(())
         }
         ["elements", n] => {
-            let n: usize =
-                n.parse().map_err(|_| anyhow::anyhow!("{}", t!("repl.usage_set_print_elements")))?;
+            let n: usize = n
+                .parse()
+                .map_err(|_| anyhow::anyhow!("{}", t!("repl.usage_set_print_elements")))?;
             dbg.set_print_elements(Some(n));
             Ok(())
         }
@@ -389,8 +420,9 @@ fn handle_set(dbg: &mut Debugger, first_tok: &str, rest_toks: &[&str]) -> anyhow
     } else {
         format!("{} {}", first_tok, rest_toks.join(" "))
     };
-    let (target, val_expr) =
-        full.split_once('=').ok_or_else(|| anyhow::anyhow!("{}", t!("repl.usage_set_full")))?;
+    let (target, val_expr) = full
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("{}", t!("repl.usage_set_full")))?;
     let target = target.trim();
     let value = expr::eval(val_expr.trim(), dbg)?;
 
@@ -418,13 +450,15 @@ fn handle_set(dbg: &mut Debugger, first_tok: &str, rest_toks: &[&str]) -> anyhow
 /// 8バイト)。どちらもハードウェアウォッチポイント(書き込み監視、
 /// 1/2/4/8バイトのいずれか)として設置する。
 fn handle_watch(dbg: &mut Debugger, rest: &[&str]) -> anyhow::Result<()> {
-    let target = rest.first().ok_or_else(|| anyhow::anyhow!("{}", t!("repl.usage_watch")))?;
+    let target = rest
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("{}", t!("repl.usage_watch")))?;
     if let Some(addr_expr) = target.strip_prefix('*') {
         let addr = expr::eval(addr_expr, dbg)?.as_i64() as u64;
         let len: u8 = match rest.get(1) {
-            Some(s) => {
-                s.parse().map_err(|_| anyhow::anyhow!("{}", t!("repl.watch_len_parse_failed", s = s)))?
-            }
+            Some(s) => s
+                .parse()
+                .map_err(|_| anyhow::anyhow!("{}", t!("repl.watch_len_parse_failed", s = s)))?,
             None => 8,
         };
         return dbg.add_watchpoint(addr, len, format!("*{:#x}", addr));
@@ -437,9 +471,15 @@ fn handle_examine(dbg: &Debugger, cmd: &str, rest: &[&str]) -> anyhow::Result<()
     let count: usize = cmd
         .split_once('/')
         .and_then(|(_, n)| n.parse().ok())
-        .or_else(|| rest.first().and_then(|s| s.strip_prefix('/')).and_then(|n| n.parse().ok()))
+        .or_else(|| {
+            rest.first()
+                .and_then(|s| s.strip_prefix('/'))
+                .and_then(|n| n.parse().ok())
+        })
         .unwrap_or(16);
-    let addr_str = rest.last().ok_or_else(|| anyhow::anyhow!("{}", t!("repl.usage_examine_n")))?;
+    let addr_str = rest
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("{}", t!("repl.usage_examine_n")))?;
     let addr = if let Some(reg) = addr_str.strip_prefix('$') {
         dbg.get_reg(reg)?
     } else {

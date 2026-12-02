@@ -2,6 +2,7 @@ mod breakpoints;
 mod execution;
 mod inspection;
 mod leak_tracking;
+mod locations;
 mod process;
 
 use crate::breakpoint::Breakpoint;
@@ -57,7 +58,7 @@ pub struct Debugger {
     load_bias: u64,
     breakpoints: HashMap<u64, Breakpoint>,
     /// `run` 前に指定されたシンボル名ブレークポイント。起動時に解決する。
-    pending_breaks: Vec<String>,
+    pending_breaks: Vec<(String, Option<String>)>,
     next_bp_id: u32,
     bp_ids: HashMap<u32, u64>,
     exited: bool,

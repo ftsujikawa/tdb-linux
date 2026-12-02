@@ -143,6 +143,19 @@ fn pump(mut reader: impl Read + Send + 'static, buf: Arc<Mutex<Vec<u8>>>) {
     }
 }
 
+/// パイプ経由ではプロンプトとコマンド出力が同じ行に並ぶため、
+/// 行頭のプロンプトだけを除去する。ソースや値の中の文字列は保持する。
+pub fn strip_repl_prompts(output: &str) -> String {
+    let mut normalized = String::with_capacity(output.len());
+    for mut line in output.split_inclusive('\n') {
+        while let Some(rest) = line.strip_prefix("(tdb) ") {
+            line = rest;
+        }
+        normalized.push_str(line);
+    }
+    normalized
+}
+
 /// tdb の対話セッション1本を表す。`send` でコマンドを流し込み、
 /// `finish` で標準入力を閉じて終了を待ち、出力をまとめて回収する。
 /// 標準出力・標準エラー出力はバックグラウンドスレッドで随時読み取って
@@ -174,7 +187,9 @@ impl Session {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().unwrap_or_else(|e| panic!("failed to spawn tdb: {e}"));
+        let mut child = cmd
+            .spawn()
+            .unwrap_or_else(|e| panic!("failed to spawn tdb: {e}"));
         let stdin = child.stdin.take().expect("tdb stdin should be piped");
         let stdout = child.stdout.take().expect("tdb stdout should be piped");
         let stderr = child.stderr.take().expect("tdb stderr should be piped");
@@ -199,7 +214,12 @@ impl Session {
             }
         });
 
-        Session { child, stdin: Some(stdin), out_buf, done }
+        Session {
+            child,
+            stdin: Some(stdin),
+            out_buf,
+            done,
+        }
     }
 
     pub fn pid(&self) -> i32 {
@@ -232,9 +252,10 @@ impl Session {
         self
     }
 
-    /// これまでに届いた標準出力・標準エラー出力を返す(非ブロッキング)。
+    /// これまでに届いた標準出力・標準エラー出力から、行頭の REPL
+    /// プロンプトを除いて返す(非ブロッキング)。生のバッファは変更しない。
     pub fn output_so_far(&self) -> String {
-        String::from_utf8_lossy(&self.out_buf.lock().unwrap()).into_owned()
+        strip_repl_prompts(&String::from_utf8_lossy(&self.out_buf.lock().unwrap()))
     }
 
     /// `pattern` を含む出力が届くまでポーリングして待つ。タイムアウトすれば

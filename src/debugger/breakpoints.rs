@@ -11,16 +11,53 @@ use std::path::PathBuf;
 
 impl Debugger {
     pub fn break_at_spec(&mut self, spec: &str) -> Result<()> {
-        if let Some(hex) = spec.strip_prefix('*') {
-            let addr = parse_addr(hex)?;
-            return self.install_breakpoint(addr, format!("*{:#x}", addr));
+        self.break_at_spec_with_condition(spec, None)
+    }
+
+    pub fn break_at_spec_with_condition(
+        &mut self,
+        spec: &str,
+        condition: Option<&str>,
+    ) -> Result<()> {
+        if let Some(condition) = condition {
+            crate::expr::validate(condition)?;
         }
-        if !self.is_running() {
-            self.pending_breaks.push(spec.to_string());
+        if !spec.starts_with('*') && !self.is_running() {
+            self.pending_breaks
+                .push((spec.to_string(), condition.map(str::to_string)));
             println!("{}", t!("dbg.pending_break_deferred", spec = spec));
             return Ok(());
         }
-        self.install_breakpoint_by_spec(spec)
+        let id = self.next_bp_id;
+        if let Some(hex) = spec.strip_prefix('*') {
+            let addr = parse_addr(hex)?;
+            self.install_breakpoint(addr, format!("*{:#x}", addr))?;
+        } else {
+            self.install_breakpoint_by_spec(spec)?;
+        }
+        if let Some(addr) = self.bp_ids.get(&id) {
+            self.breakpoints.get_mut(addr).unwrap().condition = condition.map(str::to_string);
+        }
+        Ok(())
+    }
+
+    /// Evaluate in the stopped thread after restoring RIP. Errors leave the target stopped.
+    pub(super) fn breakpoint_condition_matches(&self, addr: u64) -> Result<bool> {
+        match self
+            .breakpoints
+            .get(&addr)
+            .and_then(|bp| bp.condition.as_deref())
+        {
+            Some(condition) => crate::expr::eval(condition, self)
+                .map(|v| v.is_truthy())
+                .map_err(|err| {
+                    anyhow!(
+                        "{}",
+                        t!("dbg.bp_condition_failed", condition = condition, err = err)
+                    )
+                }),
+            None => Ok(true),
+        }
     }
 
     /// `関数名` または `ファイル名:行番号` のどちらかとして解釈しブレーク
@@ -190,6 +227,13 @@ impl Debugger {
                 t!("dbg.bp_inactive").to_string()
             };
             println!("{}: {:#x} <{}>{} {}", id, addr, sym, loc, inactive);
+            if let Some(condition) = self
+                .breakpoints
+                .get(addr)
+                .and_then(|bp| bp.condition.as_deref())
+            {
+                println!("    if {}", condition);
+            }
         }
     }
 
@@ -226,19 +270,24 @@ impl Debugger {
     /// のスコープのローカル変数/仮引数を探し、無ければグローバル変数を探す
     /// (`show globals` と同じ探索)。`watch <変数名>` から使う。
     pub fn variable_address_and_size(&self, name: &str) -> Result<(u64, u64)> {
-        if let Ok((addr, var)) = self.resolve_variable(name) {
-            return Ok((addr, var.ty.byte_size()));
-        }
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
+        if self
+            .dwarf
+            .find_variable(regs.rip.wrapping_sub(self.load_bias), name)
+            .is_some()
+        {
+            let (location, var) = self.resolve_variable(name)?;
+            return Ok((location.address()?, var.ty.byte_size()));
+        }
         let var = self
             .dwarf
             .globals()
             .iter()
             .find(|v| v.name == name)
             .ok_or_else(|| anyhow!("{}", t!("dbg.var_not_found", name = name)))?;
-        let addr = self.eval_location(&var.location, 0, &regs)?;
-        Ok((addr, var.ty.byte_size()))
+        let addr = self.eval_location(&var.location, None, &regs)?;
+        Ok((addr.address()?, var.ty.byte_size()))
     }
 
     /// ハードウェアウォッチポイントを設置する (`watch` コマンド)。`addr` は
