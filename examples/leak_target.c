@@ -1,18 +1,18 @@
 /*
- * Test program for mini-gdb heap tracing (set heap-trace on).
+ * Test program for tdb memory leak tracking (leak on).
  *
- * Expected result after "run leak_target" + "c":
- *   show leaks  -> 2 leaks, 360 bytes total
+ * Expected result after "leak on" + "run" + "continue":
+ *   leaks  -> 2 leaks, 360 bytes total
  *     - malloc(200)          200 bytes
  *     - calloc(10, 16)       160 bytes
  *
  * Usage:
- *   make leak_target
- *   ./tdb
- *   (tdb) set heap-trace on
- *   (tdb) run ./leak_target
- *   (tdb) c
- *   (tdb) show leaks
+ *   gcc -g -O0 -o examples/leak_target examples/leak_target.c
+ *   tdb examples/leak_target
+ *   (tdb) leak on
+ *   (tdb) run
+ *   (tdb) continue
+ *   (tdb) leaks
  */
 #include <stdio.h>
 #include <stdlib.h>
