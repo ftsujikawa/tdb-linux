@@ -1060,7 +1060,7 @@ fn line_steps_right_after_run_do_not_fail() {
 #[test]
 fn failed_run_can_be_retried_without_kill() {
     let fixture = build_example("break_target_no_pie", "break_target.c", &["-no-pie"]);
-    let target = fixture.with_file_name(format!("rerun_target.{}", std::process::id()));
+    let target = fixture.with_file_name(format!("rerun_target-{}", std::process::id()));
     let moved = target.with_extension("moved");
     let _ = std::fs::remove_file(&target);
     std::fs::hard_link(&fixture, &target).unwrap();
@@ -1308,5 +1308,149 @@ fn stepping_commands_report_a_kill_and_allow_a_rerun() {
         }
         session.send(&["quit"]);
         session.finish();
+    }
+}
+
+/// TC-EXEC-31: ブレークポイントを設定した命令そのものでプロセスが強制終了
+/// しても、`continue`/`up` は終了を報告し、再実行できる。
+#[test]
+fn continue_reports_a_kill_by_the_instruction_under_a_breakpoint() {
+    let target = execution_target();
+    let breakpoint = format!("break *{:#x}", instruction_address(&target, "kill_syscall"));
+    for command in ["continue", "up"] {
+        let mut session = Session::spawn(&target, &["kill"]);
+        session.send(&["run", &breakpoint]);
+        for _ in 0..2 {
+            let out = output_of(&mut session, &["continue", command, "info threads", "run"]);
+            assert_count(&out, "ブレークポイントで停止:", 1);
+            assert_count(&out, "[プロセスはシグナル SIGKILL で終了しました]", 1);
+            assert_count(&out, "エラー: プロセスは実行されていません", 1);
+            assert_count(&out, "エラー:", 1);
+            assert_contains(&out, "プロセスを起動しました");
+        }
+        session.send(&["quit"]);
+        session.finish();
+    }
+}
+
+fn termination_target() -> std::path::PathBuf {
+    build_example("termination_target", "termination_target.c", &["-pthread"])
+}
+
+/// `ready` で停止させ、終了の報告 `expected` が表示されるまで待つ。
+fn stop_in_ready_until(session: &mut Session, expected: &str) -> String {
+    session.send(&["break ready", "run", "continue"]);
+    let start = session.sync().len();
+    assert_contains(&session.sync(), "<ready>");
+    wait_for_termination(session, start, expected)
+}
+
+/// 無害なコマンドを繰り返し、出力の `start` 以降に `expected` が1回だけ
+/// 表示されるのを確かめて、その間の出力を返す。
+fn wait_for_termination(session: &mut Session, start: usize, expected: &str) -> String {
+    for _ in 0..200 {
+        // `sync` 自体も、終了を検出するコマンドを1つ実行する。
+        let out = session.sync()[start..].to_string();
+        if out.contains(expected) {
+            let out = session.sync()[start..].to_string();
+            assert_count(&out, expected, 1);
+            return out;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{expected:?} was not reported\n{}", session.sync());
+}
+
+/// TC-EXEC-32: 停止している間に外部から強制終了されたら、次のコマンドの前に
+/// 終了を1回だけ報告し、`kill` しなくても再実行できる。
+#[test]
+fn external_kill_while_stopped_is_reported_before_the_next_command() {
+    let mut session = Session::spawn(&execution_target(), &["kill"]);
+    session.send(&["run"]);
+    for _ in 0..2 {
+        let out = session.sync();
+        let pid = out.rsplit_once("(pid=").expect("pid should be shown").1;
+        let pid: i32 = pid.split(',').next().unwrap().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        wait_for_termination(
+            &mut session,
+            out.len(),
+            "[プロセスはシグナル SIGKILL で終了しました]",
+        );
+
+        let out = output_of(&mut session, &["step", "continue", "print $rip", "run"]);
+        assert_count(&out, "エラー: プロセスは実行されていません", 3);
+        assert_count(&out, "エラー:", 3);
+        assert_not_contains(&out, "で終了しました");
+        assert_contains(&out, "プロセスを起動しました");
+    }
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-EXEC-33: メインスレッドが停止している間に、別のスレッドがプロセスを
+/// 終了させた場合も、終了コードやシグナルを報告する。
+#[test]
+fn termination_by_another_thread_while_stopped_is_reported() {
+    for (mode, expected) in [
+        ("other-exit", "[プロセスは終了しました (code=5)]"),
+        ("other-kill", "[プロセスはシグナル SIGKILL で終了しました]"),
+    ] {
+        let mut session = Session::spawn(&termination_target(), &[mode]);
+        stop_in_ready_until(&mut session, expected);
+        let out = output_of(&mut session, &["next", "run", "continue"]);
+        assert_count(&out, "エラー: プロセスは実行されていません", 1);
+        assert_count(&out, "エラー:", 1);
+        assert_contains(&out, "<ready>");
+        session.send(&["quit"]);
+        session.finish();
+    }
+}
+
+/// TC-EXEC-34: 他のスレッドが残っていても、メインスレッドの `step`/`next` で
+/// プロセスが終了したときに固まらない。
+#[test]
+fn stepping_does_not_hang_when_a_multithreaded_process_ends() {
+    let line = marker_line(
+        include_str!("../examples/termination_target.c"),
+        "/* ends with other threads */",
+    );
+    for (mode, expected) in [
+        ("main-exit", "[プロセスは終了しました (code=5)]"),
+        ("main-kill", "[プロセスはシグナル SIGKILL で終了しました]"),
+    ] {
+        let mut session = Session::spawn(&termination_target(), &[mode]);
+        session.send(&[&format!("break termination_target.c:{line}"), "run"]);
+        let out = output_of(&mut session, &["continue", "next", "info threads", "run"]);
+        assert_count(&out, "ブレークポイントで停止:", 1);
+        assert_count(&out, expected, 1);
+        assert_count(&out, "エラー: プロセスは実行されていません", 1);
+        assert_contains(&out, "プロセスを起動しました");
+        // `step` は `end_process` に入り、その中で終了する。
+        let out = output_of(&mut session, &["continue", "step", "step", "step", "step"]);
+        assert_count(&out, expected, 1);
+        assert_not_contains(&out, "ESRCH");
+        session.send(&["quit"]);
+        session.finish();
+    }
+}
+
+/// TC-EXEC-35: `fork` した片方が停止中に終了しても、残りのプロセスに
+/// フォーカスを移し、`continue` で最後まで実行できる。
+#[test]
+fn termination_of_one_forked_process_moves_the_focus_to_the_other() {
+    for (mode, expected) in [
+        ("child", "[子プロセス (pid="),
+        ("parent", "[プロセスはシグナル SIGKILL で終了しました]"),
+    ] {
+        let mut session = Session::spawn(&termination_target(), &[mode]);
+        let out = stop_in_ready_until(&mut session, expected);
+        assert_contains(&out, "SIGKILL で終了しました]");
+        assert_contains(&out, "に切り替えました");
+        // 子の終了を知らせる SIGCHLD で停止することがある。
+        session.send(&["continue", "continue"]);
+        session.wait_for("プロセスは終了しました (code=8)", Duration::from_secs(10));
+        session.send(&["quit"]);
+        assert_not_contains(&session.finish(), "ESRCH");
     }
 }

@@ -255,11 +255,124 @@ impl Debugger {
             } else {
                 ptrace::cont(tid, None)?;
             }
-            let status = waitpid(tid, None)?;
+            let status = self.wait_for_thread(tid)?;
             if !self.take_pause_stop(status) {
                 return Ok(status);
             }
         }
+    }
+
+    /// スレッド `tid` の停止か終了を待つ。
+    ///
+    /// プロセスが終了しても、メインスレッドの終了は、他のスレッドをすべて
+    /// 回収するまで `waitpid` で受け取れない。メインスレッドだけを待つと
+    /// 固まるため、終了したスレッドを回収しながら待つ。
+    fn wait_for_thread(&mut self, tid: Pid) -> Result<WaitStatus> {
+        const SPINS: u32 = 100;
+        if self.threads.len() <= 1 {
+            return Ok(waitpid(tid, None)?);
+        }
+        let mut tries = 0;
+        loop {
+            match waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))? {
+                WaitStatus::StillAlive => {}
+                status => return Ok(status),
+            }
+            // 1命令の実行はすぐに終わるため、しばらくは間を置かずに調べる。
+            tries += 1;
+            if tries > SPINS {
+                if tries == SPINS + 1 && Self::process_of(tid) != Some(tid) {
+                    // メインスレッド以外の終了は、そのまま受け取れる。
+                    return Ok(waitpid(tid, None)?);
+                }
+                if Self::is_thread_dead(tid) {
+                    for other in self.threads_of_process(tid) {
+                        if other != tid {
+                            self.reap_dead_thread(other);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+
+    /// 停止中のはずのフォーカス中のスレッドが、外部からの `SIGKILL` や、別の
+    /// スレッドの `exit` で既に終了していれば、そのプロセスの終了を報告して
+    /// 記録から取り除く。コマンドを実行する前に毎回呼ぶ。
+    pub fn detect_termination(&mut self) {
+        const TIMEOUT: Duration = Duration::from_secs(1);
+        let Some(focus) = self.current_tid.filter(|_| self.is_running()) else {
+            return;
+        };
+        if !Self::is_thread_dead(focus) {
+            return;
+        }
+        let process = Self::process_of(focus).unwrap_or(focus);
+        let mut members = self.threads_of_process(process);
+        let mut end = None;
+        // メインスレッドの終了は、他のスレッドを回収した後に受け取れる。
+        let deadline = Instant::now() + TIMEOUT;
+        while !members.is_empty() && Instant::now() < deadline {
+            members.retain(|&tid| {
+                let status = self.reap_dead_thread(tid);
+                if tid == process || end.is_none() {
+                    end = status.or(end);
+                }
+                self.threads.contains(&tid)
+            });
+            std::thread::sleep(Duration::from_micros(200));
+        }
+
+        let all_gone = self.processes.is_empty() || self.threads.is_empty();
+        if all_gone {
+            self.mark_exited();
+        }
+        let is_child = !all_gone && Some(process) != self.pid;
+        let pid = process.as_raw();
+        match end {
+            Some(WaitStatus::Exited(_, code)) if is_child => {
+                println!("{}", t!("dbg.child_process_exited", pid = pid, code = code));
+            }
+            Some(WaitStatus::Signaled(_, sig, _)) if is_child => {
+                println!("{}", t!("dbg.child_process_signaled", pid = pid, sig = sig));
+            }
+            Some(WaitStatus::Exited(_, code)) => {
+                println!("{}", t!("dbg.process_exited", code = code));
+            }
+            Some(WaitStatus::Signaled(_, sig, _)) => {
+                println!("{}", t!("dbg.process_signaled", sig = sig));
+            }
+            _ => {}
+        }
+        if let Some(tid) = self.current_tid.filter(|_| !all_gone) {
+            let id = self.canonical_thread_id(tid, 0);
+            println!("{}", t!("dbg.thread_switched", id = id, tid = tid.as_raw()));
+        }
+    }
+
+    /// 終了済みのスレッド `tid` を回収して記録から取り除き、終了状態を返す。
+    /// 動作中や停止中のスレッドの状態は消費しない。
+    fn reap_dead_thread(&mut self, tid: Pid) -> Option<WaitStatus> {
+        if !Self::is_thread_dead(tid) {
+            return None;
+        }
+        match waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
+            Ok(WaitStatus::StillAlive) => None,
+            result => {
+                self.on_thread_gone(tid);
+                result.ok()
+            }
+        }
+    }
+
+    /// プロセス `process` に属する、追跡中のスレッド。
+    fn threads_of_process(&self, process: Pid) -> Vec<Pid> {
+        self.threads
+            .iter()
+            .copied()
+            .filter(|&tid| Self::process_of(tid) == Some(process))
+            .collect()
     }
 
     /// `status` が、遅れて届いた `with_thread_paused` の `SIGSTOP` による
@@ -342,19 +455,21 @@ impl Debugger {
     /// `/proc/<tid>/status` の `State:` 行から、そのスレッドが現在
     /// 実行中(ptrace 停止中でない)かどうかを判定する。`lock` 実行時、
     /// 既に停止しているスレッドへ余計な `SIGSTOP` を送らないために使う。
-    fn is_thread_running(tid: Pid) -> bool {
-        let Ok(status) = fs::read_to_string(format!("/proc/{}/status", tid.as_raw())) else {
-            return false;
-        };
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("State:") {
-                return matches!(
-                    rest.trim().chars().next(),
-                    Some('R') | Some('S') | Some('D')
-                );
-            }
-        }
-        false
+    pub(super) fn is_thread_running(tid: Pid) -> bool {
+        matches!(Self::thread_state(tid), Some('R' | 'S' | 'D'))
+    }
+
+    /// スレッド `tid` が終了しているかどうか(まだ回収していないものを含む)。
+    fn is_thread_dead(tid: Pid) -> bool {
+        matches!(Self::thread_state(tid), None | Some('Z' | 'X'))
+    }
+
+    fn thread_state(tid: Pid) -> Option<char> {
+        let status = fs::read_to_string(format!("/proc/{}/status", tid.as_raw())).ok()?;
+        let state = status
+            .lines()
+            .find_map(|line| line.strip_prefix("State:"))?;
+        state.trim().chars().next()
     }
 
     /// スレッド `tid` が「ブレークポイントの int3 実行直後」(rip がブレーク

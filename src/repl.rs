@@ -60,6 +60,7 @@ fn dispatch(dbg: &mut Debugger, line: &str) -> bool {
     let cmd = parts.next().unwrap_or("");
     let rest: Vec<&str> = parts.collect();
 
+    dbg.detect_termination();
     let result = match cmd {
         "run" | "r" => dbg.start(),
         "break" | "b" => match rest.first() {

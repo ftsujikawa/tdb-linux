@@ -51,6 +51,11 @@ impl Debugger {
                 println!("{}", t!("dbg.process_exited", code = code));
                 return Ok(None);
             }
+            WaitStatus::Signaled(tid, sig, _) => {
+                self.mark_thread_exited(tid);
+                println!("{}", t!("dbg.process_signaled", sig = sig));
+                return Ok(None);
+            }
             WaitStatus::Stopped(_, Signal::SIGTRAP) => watchpoint = self.check_watchpoint_hit()?,
             _ => {}
         }
@@ -71,7 +76,12 @@ impl Debugger {
     }
 
     pub fn cont(&mut self) -> Result<()> {
-        self.pid()?;
+        let pid = self.pid()?;
+        if Self::is_thread_running(pid) {
+            // 停止していたプロセスが終了し、動作中の別のプロセスにフォーカスが
+            // 移っている。再開は不要で、次の停止を待つだけでよい。
+            return self.wait_and_report(None);
+        }
         if let Some(msg) = self.step_over_current_breakpoint()? {
             return self.report_watchpoint(msg);
         }
