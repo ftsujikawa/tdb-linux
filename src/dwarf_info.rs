@@ -127,6 +127,19 @@ impl LocationDescription {
     }
 }
 
+/// 場所式の型付き演算で使う、基本型に対応する値の型。gimli が扱わない文字型と
+/// 真偽値型も、同じ幅の整数として計算できるようにする。
+fn value_type(encoding: gimli::DwAte, size: u64) -> Option<gimli::ValueType> {
+    let encoding = match encoding {
+        gimli::DW_ATE_signed_char => gimli::DW_ATE_signed,
+        gimli::DW_ATE_unsigned_char | gimli::DW_ATE_boolean | gimli::DW_ATE_UTF => {
+            gimli::DW_ATE_unsigned
+        }
+        other => other,
+    };
+    gimli::ValueType::from_encoding(encoding, size)
+}
+
 pub enum CfaDescription {
     Register(gimli::Register, i64),
     Expression(Vec<u8>),
@@ -232,7 +245,7 @@ impl DwarfInfo {
                             .attr_value(gimli::DW_AT_byte_size)
                             .and_then(|a| a.udata_value()),
                     ) {
-                        if let Some(ty) = gimli::ValueType::from_encoding(encoding, size) {
+                        if let Some(ty) = value_type(encoding, size) {
                             base_types.insert((unit_offset, entry.offset().0), ty);
                         }
                     }

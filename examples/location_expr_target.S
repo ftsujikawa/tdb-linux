@@ -364,6 +364,12 @@ typed negative_float_to_double,.Ldouble,.Lfloat,.float,4,-1.5,convert .Ldouble
 996:
 .endm
 branching_conversion
+/* Character and boolean base types as typed operands. */
+typed signed_char_operand,.Lschar,.Lschar,.byte,1,-128
+typed unsigned_char_operand,.Lbyte,.Lbyte,.byte,1,255
+typed char_to_double,.Ldouble,.Lschar,.byte,1,-5,convert .Ldouble
+typed char16_operand,.Lushort,.Lchar16,.short,2,65535
+typed bool_operand,.Lbyte,.Lbool,.byte,1,1
 typed converted_255,.Lbyte,.Lint,.long,4,255,convert .Luint8
 typed converted_256,.Lbyte,.Lint,.long,4,256,convert .Luint8
 /* DW_OP_deref_type and DW_OP_regval_type. */
@@ -480,6 +486,14 @@ var frame_local,.Lint,0x91,0x7c
 .asciz "double"
 .byte 4,8
 /* 8-bit types with the plain integer encodings, for typed operands. */
+.Lchar16:
+.uleb128 4
+.asciz "char16_t"
+.byte 0x10,2
+.Lbool:
+.uleb128 4
+.asciz "_Bool"
+.byte 2,1
 .Lint8:
 .uleb128 4
 .asciz "int8"

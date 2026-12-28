@@ -1081,3 +1081,25 @@ mod float_conversion_cases {
         check(&[("branching_conversion", "3")]);
     }
 }
+
+/// 文字型・真偽値型を使う型付きの場所式は、同じ幅の整数として計算できる。
+#[test]
+fn character_and_boolean_base_types_work_as_typed_operands() {
+    let out = at_expression_start(&[
+        "print signed_char_operand",
+        "print unsigned_char_operand",
+        "print char_to_double",
+        "print char16_operand",
+        "print bool_operand",
+    ]);
+    for expected in [
+        "signed_char_operand = -128\n",
+        "unsigned_char_operand = 255\n",
+        "char_to_double = -5\n",
+        "char16_operand = 65535\n",
+        "bool_operand = 1\n",
+    ] {
+        assert_contains(&out, expected);
+    }
+    assert_not_contains(&out, "Error:");
+}
