@@ -642,3 +642,76 @@ fn conditional_address_breakpoint_uses_registers_before_function_prologue() {
     assert_eq!(out.matches("ブレークポイントで停止:").count(), 1, "{out}");
     assert_contains(&out, "code=0");
 }
+
+/// TC-BP-11 (異常系): 存在しない番号の `delete` はエラーになり、番号の無い
+/// `delete` は使い方を表示する。他のブレークポイントには影響しない。
+#[test]
+fn deleting_unknown_breakpoint_reports_error_and_keeps_the_others() {
+    let target = build_example("break_target", "break_target.c", &[]);
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "delete 1",
+            "break add",
+            "break break_target.c:15",
+            "run",
+            "delete 9",
+            "delete",
+            "delete abc",
+            "delete 2",
+            "delete 2",
+            "info breakpoints",
+            "continue",
+            "delete 1",
+            "continue",
+            "delete 1",
+            "quit",
+        ],
+    );
+
+    // 起動前、削除済み、プロセス終了後のどれでも同じエラーになる。
+    assert_count(&out, "エラー: ブレークポイント 1 は存在しません", 2);
+    assert_count(&out, "エラー: ブレークポイント 9 は存在しません", 1);
+    assert_count(&out, "エラー: ブレークポイント 2 は存在しません", 1);
+    assert_count(&out, "エラー:", 4);
+    assert_count(&out, "使い方: delete <番号>", 2);
+    assert_count(&out, "ブレークポイント 1 を削除しました", 1);
+    assert_count(&out, "ブレークポイントで停止:", 1);
+    assert_contains(&out, "\n1: 0x");
+    assert_not_contains(&out, "\n2: 0x");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
+
+/// TC-BP-12: まだプログラムに設置されていないブレークポイントは、一覧で
+/// 「(未実行)」と表示され、削除できる。
+#[test]
+fn breakpoint_not_yet_installed_is_listed_as_inactive_and_can_be_deleted() {
+    let target = build_example("break_target_no_pie", "break_target.c", &["-no-pie"]);
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["syms add"]);
+    let symbols = session.sync();
+    let address = symbols
+        .lines()
+        .find(|line| line.ends_with(" add"))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or_else(|| panic!("add is missing\n{symbols}"));
+    session.send(&[
+        &format!("break *{address}"),
+        "info breakpoints",
+        "delete 1",
+        "info breakpoints",
+        "quit",
+    ]);
+    let out = session.finish();
+
+    let line = out
+        .lines()
+        .find(|line| line.starts_with("1: 0x"))
+        .unwrap_or_else(|| panic!("breakpoint 1 is missing\n{out}"));
+    assert_contains(line, "<add>");
+    assert_contains(line, "(未実行)");
+    assert_contains(&out, "ブレークポイント 1 を削除しました");
+    assert_contains(&out, "ブレークポイントは設定されていません");
+    assert_not_contains(&out, "エラー:");
+}

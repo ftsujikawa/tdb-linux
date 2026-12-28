@@ -471,3 +471,53 @@ fn temporary_breakpoints_do_not_corrupt_other_threads() {
         assert_contains(&out, "プロセスは終了しました (code=0)");
     }
 }
+
+/// TC-THR-14 (異常系): `lock` 中は、停止中のスレッドでもロック対象以外へは
+/// 切り替えられない。フォーカスとロックはそのまま残る。
+#[test]
+fn switching_away_from_a_locked_thread_is_rejected() {
+    let (mut session, focused, held) = stop_both_workers_in_tick();
+    let start = session.sync().len();
+    session.send(&[
+        &format!("lock {focused}"),
+        &format!("thread {held}"),
+        "info threads",
+    ]);
+    let rejected = session.sync()[start..].to_string();
+    assert_count(&rejected, "エラー:", 1);
+    assert_contains(
+        &rejected,
+        "スレッドがロックされているため切り替えできません",
+    );
+    assert_eq!(focused_thread_id(&rejected), focused, "{rejected}");
+
+    // ロック対象自身への切り替えはできる。
+    let start = session.sync().len();
+    session.send(&[&format!("thread {focused}"), "delete 1", "unlock"]);
+    session.send(&["continue", "quit"]);
+    let out = session.finish()[start..].to_string();
+    assert_not_contains(&out, "エラー:");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
+
+/// TC-THR-15 (異常系): 存在しない番号や番号の無い `thread`/`lock` は、
+/// 起動前でもプロセス終了後でもエラーか使い方の表示になる。
+#[test]
+fn invalid_thread_numbers_are_reported_in_every_process_state() {
+    let commands = ["thread 99", "lock 99", "thread", "thread abc", "lock"];
+    let mut script = Vec::new();
+    script.extend(commands);
+    script.push("run");
+    script.extend(commands);
+    script.push("continue");
+    script.extend(commands);
+    script.push("quit");
+    let target = build_example("break_target", "break_target.c", &[]);
+    let out = run_script(&target, &[], &script);
+
+    assert_count(&out, "エラー: スレッド 99 は存在しません", 6);
+    assert_count(&out, "エラー:", 6);
+    assert_count(&out, "使い方: thread <スレッド番号>", 6);
+    assert_count(&out, "使い方: lock <スレッド番号>", 3);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
