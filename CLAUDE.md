@@ -22,7 +22,7 @@ cargo llvm-cov --all-targets                            # カバレッジ（carg
 ```
 
 - CI（`.github/workflows/test.yml`）は Rust 1.100.0、`ubuntu-24.04`、`push` 時に上記のテストコマンドを実行します。
-- テストには GCC と `ptrace` の許可が必要です。`location_tests` は `nm` と `readelf` も使います。
+- テストには GCC と `ptrace` の許可が必要です。`location_tests` は `nm` と `readelf`、`leak_tests` は `nm` と静的リンク用の `libc.a` も使います。
 - `expr.y` の `UMINUS` 未使用トークン警告は既知の警告です（`build.rs` 参照）。
 
 ## アーキテクチャ

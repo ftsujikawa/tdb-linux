@@ -661,7 +661,7 @@ right = 2
 
 ## テスト
 
-Linux/x86_64、GCC、`nm`、`readelf` と `ptrace` を使用できる環境で実行します。
+Linux/x86_64、GCC、`nm`、`readelf`、静的リンク用の libc (`libc.a`) と `ptrace` を使用できる環境で実行します。
 テスト用の実行ファイルはヘルパーが `target/test-fixtures/` に生成します。
 
 ```sh
