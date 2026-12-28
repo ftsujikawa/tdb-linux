@@ -549,9 +549,15 @@ impl Debugger {
                         ),
                     };
                     let elem_size = element_ty.byte_size().max(1);
-                    let offset = idx.wrapping_mul(elem_size as i64);
+                    // あふれた値をそのまま使うと、別の要素を読み書きしてしまう。
+                    let out_of_bounds = || anyhow!("{}", t!("dbg.location_bounds"));
+                    let offset = i64::try_from(elem_size)
+                        .ok()
+                        .and_then(|size| idx.checked_mul(size))
+                        .ok_or_else(out_of_bounds)?;
                     let elem_addr = if offset < 0 {
-                        VariableLocation::from(base_addr.address()?.wrapping_add_signed(offset))
+                        let address = base_addr.address()?.checked_add_signed(offset);
+                        VariableLocation::from(address.ok_or_else(out_of_bounds)?)
                     } else {
                         base_addr.offset(offset as u64)?
                     };

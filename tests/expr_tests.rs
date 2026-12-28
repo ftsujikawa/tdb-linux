@@ -666,3 +666,57 @@ fn comparisons_and_logical_operators_follow_c_precedence_and_short_circuit() {
     }
     assert_not_contains(&out, "エラー:");
 }
+
+/// TC-EXPR-18: 添字と要素サイズの積やアドレスが64ビットに収まらない場合は、
+/// 別の要素を読み書きせずエラーにする。
+#[test]
+fn overflowing_array_index_is_rejected_without_touching_other_elements() {
+    // int は4バイト、行 (int[2]) は8バイト。あふれた積を使うと、それぞれ
+    // matrix[0][1]、matrix[0][1]、matrix[1][0] を指してしまう。
+    let elements = [
+        "matrix[0][4611686018427387905]",
+        "matrix[0][-4611686018427387903]",
+        "matrix[2305843009213693953][0]",
+        "matrix[0][-2305843009213693952]",
+    ];
+    let mut commands = vec!["lang en".to_string(), "run".into(), coverage_target_stop()];
+    commands.push("continue".into());
+    for element in elements {
+        commands.push(format!("print {element}"));
+        commands.push(format!("set {element} = 99"));
+    }
+    commands.extend(["print matrix", "quit"].map(String::from));
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    let out = run_script(&coverage_target(), &[], &commands);
+
+    assert_count(&out, "Error:", 2 * elements.len());
+    assert_count(
+        &out,
+        "Variable location or size is out of bounds",
+        2 * elements.len(),
+    );
+    assert_contains(&out, "matrix = {{1, 2}, {3, 4}}");
+}
+
+/// TC-EXPR-19: 範囲内に収まる負の添字は、C と同じく手前の要素を指す。
+#[test]
+fn negative_index_refers_to_the_preceding_element() {
+    let out = run_script(
+        &coverage_target(),
+        &[],
+        &[
+            "lang en",
+            "run",
+            &coverage_target_stop(),
+            "continue",
+            "print matrix[1][-1]",
+            "set matrix[1][-2] = 9",
+            "print matrix",
+            "quit",
+        ],
+    );
+
+    assert_contains(&out, "matrix[1][-1] = 2");
+    assert_contains(&out, "matrix = {{9, 2}, {3, 4}}");
+    assert_not_contains(&out, "Error:");
+}
