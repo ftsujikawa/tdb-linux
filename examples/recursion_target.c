@@ -27,7 +27,7 @@ void sort(int depth) {
     int values[2] = {2, 1};
     level = depth;
     qsort(values, 2, sizeof values[0], compare); /* library call */
-    level = values[0] - 1;                       /* after library call */
+    level = 0;                                   /* after library call */
 }
 
 int main(void) {

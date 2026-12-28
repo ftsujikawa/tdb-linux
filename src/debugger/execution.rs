@@ -8,6 +8,7 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use rust_i18n::t;
+use std::path::PathBuf;
 
 enum StepStop {
     Exited,
@@ -254,6 +255,41 @@ impl Debugger {
         self.show_stop_location(addr);
     }
 
+    /// `rip` が `start_line` とは別の行の (is_stmt な) 位置であれば、その行を
+    /// 表示して `true` を返す(`step`/`next` はそこで停止する)。
+    fn report_new_line(&self, rip: u64, start_line: &Option<(PathBuf, u32)>) -> bool {
+        let Some(row) = self.dwarf.lookup(rip.wrapping_sub(self.load_bias)) else {
+            return false;
+        };
+        let line = Some((row.file.clone(), row.line));
+        if !row.is_stmt || line == *start_line {
+            return false;
+        }
+        if !self.print_source_context(&row.file, row.line) {
+            println!("{}:{}", row.file.display(), row.line);
+        }
+        true
+    }
+
+    /// `finish_undebugged_frame` で進んだ位置で停止すべきなら、理由を表示して
+    /// `true` を返す。戻った位置が既に次の行の先頭のことがあるため、1命令
+    /// だけの行を飛ばさないよう、次の命令を実行する前に調べる。
+    fn report_stop_after_undebugged_frame(
+        &mut self,
+        start_line: &Option<(PathBuf, u32)>,
+    ) -> Result<bool> {
+        if let Some(msg) = self.check_watchpoint_hit()? {
+            self.report_watchpoint(msg)?;
+            return Ok(true);
+        }
+        let rip = registers::get_regs(self.pid()?)?.rip;
+        if self.user_breakpoint_matches(rip)? {
+            self.report_breakpoint(rip);
+            return Ok(true);
+        }
+        Ok(self.report_new_line(rip, start_line))
+    }
+
     /// ソース行単位でステップイン実行する。DWARF 行情報を使い、行番号が
     /// 変わる(かつ is_stmt な)アドレスまで機械語命令を1つずつ実行する。
     /// `call` 命令も1命令として実行されるだけなので、呼び出し先に自然に
@@ -287,14 +323,7 @@ impl Debugger {
                 StepStop::Other(rip) => {
                     let link_ip = rip.wrapping_sub(self.load_bias);
                     match self.dwarf.lookup(link_ip) {
-                        Some(row)
-                            if row.is_stmt && Some((row.file.clone(), row.line)) != start_line =>
-                        {
-                            if !self.print_source_context(&row.file, row.line) {
-                                println!("{}:{}", row.file.display(), row.line);
-                            }
-                            return Ok(());
-                        }
+                        Some(_) if self.report_new_line(rip, &start_line) => return Ok(()),
                         Some(_) => continue,
                         None => {
                             if !self.finish_undebugged_frame(from)? {
@@ -304,9 +333,7 @@ impl Debugger {
                             if self.exited {
                                 return Ok(());
                             }
-                            let rip = registers::get_regs(pid)?.rip;
-                            if self.user_breakpoint_matches(rip)? {
-                                self.report_breakpoint(rip);
+                            if self.report_stop_after_undebugged_frame(&start_line)? {
                                 return Ok(());
                             }
                         }
@@ -368,14 +395,7 @@ impl Debugger {
                 StepStop::Other(rip) => {
                     let link_ip = rip.wrapping_sub(self.load_bias);
                     match self.dwarf.lookup(link_ip) {
-                        Some(row)
-                            if row.is_stmt && Some((row.file.clone(), row.line)) != start_line =>
-                        {
-                            if !self.print_source_context(&row.file, row.line) {
-                                println!("{}:{}", row.file.display(), row.line);
-                            }
-                            return Ok(());
-                        }
+                        Some(_) if self.report_new_line(rip, &start_line) => return Ok(()),
                         Some(_) => continue,
                         None if temp_bp == Some(rip) => {
                             self.show_stop_location(rip);
@@ -389,9 +409,7 @@ impl Debugger {
                             if self.exited {
                                 return Ok(());
                             }
-                            let rip = registers::get_regs(pid)?.rip;
-                            if self.user_breakpoint_matches(rip)? {
-                                self.report_breakpoint(rip);
+                            if self.report_stop_after_undebugged_frame(&start_line)? {
                                 return Ok(());
                             }
                         }

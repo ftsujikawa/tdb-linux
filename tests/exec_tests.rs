@@ -1236,3 +1236,37 @@ fn nexti_ignores_other_threads_returning_to_the_same_address() {
     session.send(&["quit"]);
     session.finish();
 }
+
+/// TC-EXEC-28: ライブラリ関数の呼び出しを `step`/`next` で通り過ぎたとき、
+/// 次の行が1命令だけでも飛ばさずに停止する。
+#[test]
+fn stepping_past_a_library_call_does_not_skip_a_single_instruction_line() {
+    for command in ["step", "next"] {
+        let mut session = stop_in_recursion("/* library call */", "depth == 0");
+        let after = marker_line(
+            include_str!("../examples/recursion_target.c"),
+            "/* after library call */",
+        );
+        for line in [after, after + 1] {
+            let out = output_of(&mut session, &[command]);
+            assert_contains(&out, &format!("recursion_target.c:{line}\n"));
+        }
+        session.send(&["quit"]);
+        assert_not_contains(&session.finish(), "エラー:");
+    }
+}
+
+/// TC-EXEC-29: ライブラリ関数のコールバックでウォッチポイントが発火したら、
+/// `step`/`next` はその場で報告する。
+#[test]
+fn stepping_past_a_library_call_reports_a_watchpoint_hit_in_its_callback() {
+    for command in ["step", "next"] {
+        let mut session = stop_in_recursion("/* library call */", "depth == 2");
+        let out = output_of(&mut session, &["watch level", command, "print depth"]);
+        assert_contains(&out, "がトリガーされました: level");
+        assert_contains(&out, "旧値 = 0x2\n  新値 = 0x1\n");
+        assert_contains(&out, "\ndepth = 1\n");
+        session.send(&["quit"]);
+        assert_not_contains(&session.finish(), "エラー:");
+    }
+}
