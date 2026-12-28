@@ -32,6 +32,11 @@ impl Debugger {
         let id = self.next_bp_id;
         if let Some(hex) = spec.strip_prefix('*') {
             let addr = parse_addr(hex)?;
+            // 実行時アドレスは起動するまで決まらず、`start` は設置済みの
+            // ブレークポイントを破棄するため、起動前には受け付けない。
+            if !self.is_running() {
+                bail!("{}", t!("dbg.bp_addr_needs_process"));
+            }
             self.install_breakpoint(addr, format!("*{:#x}", addr))?;
         } else {
             self.install_breakpoint_by_spec(spec)?;

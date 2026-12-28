@@ -683,10 +683,10 @@ fn deleting_unknown_breakpoint_reports_error_and_keeps_the_others() {
     assert_contains(&out, "プロセスは終了しました (code=0)");
 }
 
-/// TC-BP-12: まだプログラムに設置されていないブレークポイントは、一覧で
-/// 「(未実行)」と表示され、削除できる。
+/// TC-BP-12: アドレス指定の `break` は起動前と終了後にはエラーになり、
+/// 一覧に残らない。番号も消費せず、起動後は同じ指定で停止できる。
 #[test]
-fn breakpoint_not_yet_installed_is_listed_as_inactive_and_can_be_deleted() {
+fn address_breakpoint_is_rejected_unless_the_process_is_running() {
     let target = build_example("break_target_no_pie", "break_target.c", &["-no-pie"]);
     let mut session = Session::spawn(&target, &[]);
     session.send(&["syms add"]);
@@ -696,22 +696,24 @@ fn breakpoint_not_yet_installed_is_listed_as_inactive_and_can_be_deleted() {
         .find(|line| line.ends_with(" add"))
         .and_then(|line| line.split_whitespace().next())
         .unwrap_or_else(|| panic!("add is missing\n{symbols}"));
-    session.send(&[
-        &format!("break *{address}"),
-        "info breakpoints",
-        "delete 1",
-        "info breakpoints",
-        "quit",
-    ]);
-    let out = session.finish();
+    let install = format!("break *{address}");
+    let conditional = format!("break *{address} if 1");
+    let error = "エラー: アドレス指定のブレークポイントは、プロセスの実行中にだけ設定できます";
 
-    let line = out
-        .lines()
-        .find(|line| line.starts_with("1: 0x"))
-        .unwrap_or_else(|| panic!("breakpoint 1 is missing\n{out}"));
-    assert_contains(line, "<add>");
-    assert_contains(line, "(未実行)");
-    assert_contains(&out, "ブレークポイント 1 を削除しました");
-    assert_contains(&out, "ブレークポイントは設定されていません");
-    assert_not_contains(&out, "エラー:");
+    session.send(&[&install, &conditional, "info breakpoints"]);
+    let before = session.sync();
+    assert_count(&before, error, 2);
+    assert_contains(&before, "ブレークポイントは設定されていません");
+
+    session.send(&["run", &install, "continue"]);
+    let running = session.sync()[before.len()..].to_string();
+    assert_contains(&running, "ブレークポイント 1 を ");
+    assert_contains(&running, "ブレークポイントで停止:");
+    assert_not_contains(&running, "エラー:");
+
+    session.send(&["delete 1", "continue", &install, "info breakpoints", "quit"]);
+    let out = session.finish();
+    assert_contains(&out, "プロセスは終了しました");
+    assert_count(&out, error, 3);
+    assert_count(&out, "ブレークポイントは設定されていません", 2);
 }
