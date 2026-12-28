@@ -523,7 +523,8 @@ impl Debugger {
         let bytes = self.read_mem(addr, len as usize)?;
         let last_value = bytes_to_u64(&bytes);
         // DR レジスタはスレッドごとの状態なので、既知の全スレッドに設置する
-        // (新しく作られるスレッドには `register_thread` が同じ設定を行う)。
+        // (新しく作られるスレッドには、初回停止時に `install_watchpoints_in` が
+        // 同じ設定を行う)。
         // `current_tid` は確実に ptrace 停止中なのでエラーを伝播するが、
         // それ以外のスレッドはバックグラウンドで動いていて(ptrace 停止して
         // いなくて)DR レジスタの読み書きができないことがあるため、

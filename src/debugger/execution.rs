@@ -649,7 +649,9 @@ impl Debugger {
                     // SIGSTOP のこともあるため、シグナル種別を問わず
                     // 無条件に読み飛ばす(ただし `lock` 中でロック対象外の
                     // スレッドなら、`resume_or_hold` が判断して停止させたまま
-                    // にする)。
+                    // にする)。確実に停止しているこの時点で、ウォッチ
+                    // ポイントを反映する。
+                    self.install_watchpoints_in(tid);
                     self.resume_or_hold(tid);
                     continue;
                 }

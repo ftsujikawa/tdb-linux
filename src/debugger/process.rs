@@ -102,19 +102,25 @@ impl Debugger {
     }
 
     /// 新規スレッド `tid` を登録する(`PTRACE_O_TRACECLONE` による自動
-    /// アタッチ検出時、`wait_and_report` から呼ぶ)。既存のウォッチポイントは
-    /// DR レジスタがスレッドごとの状態のため、新しいスレッドにも同じ設定を
-    /// 反映する。
+    /// アタッチ検出時、`wait_and_report` から呼ぶ)。この時点ではまだ停止して
+    /// いないことがあるため、ウォッチポイントの設定は、初回停止を確認して
+    /// から `install_watchpoints_in` で行う。
     pub(super) fn register_thread(&mut self, tid: Pid) {
         if self.threads.insert(tid) {
             let id = self.next_thread_id;
             self.next_thread_id += 1;
             self.thread_ids.insert(id, tid);
             self.pending_initial_stop.insert(tid);
-            for (slot, wp) in self.watchpoints.iter().enumerate() {
-                if let Some(wp) = wp {
-                    let _ = self.install_watch_slot(tid, slot, wp.addr, wp.len);
-                }
+        }
+    }
+
+    /// 停止中のスレッド `tid` に、現在のウォッチポイントをすべて設定する
+    /// (DR レジスタはスレッドごとの状態で、新しいスレッドには引き継がれない)。
+    /// 停止中にシグナル等で終了していることもあるため、失敗は無視する。
+    pub(super) fn install_watchpoints_in(&self, tid: Pid) {
+        for (slot, wp) in self.watchpoints.iter().enumerate() {
+            if let Some(wp) = wp {
+                let _ = self.install_watch_slot(tid, slot, wp.addr, wp.len);
             }
         }
     }

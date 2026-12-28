@@ -507,3 +507,36 @@ fn watch_scope_left_by_longjmp_is_detected_at_the_next_write() {
     session.send(&["quit"]);
     session.finish();
 }
+
+/// TC-WP-20: `watch` の後に作られたスレッドと `fork` の子にも監視が
+/// 反映され、それぞれの書き込みで必ず停止する。
+#[test]
+fn watchpoint_applies_to_threads_and_processes_created_later() {
+    let target = build_example(
+        "watch_thread_target",
+        "watch_thread_target.c",
+        &["-pthread"],
+    );
+    let line = include_str!("../examples/watch_thread_target.c")
+        .lines()
+        .position(|line| line.contains("/* before threads */"))
+        .expect("marker line should exist")
+        + 1;
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&[
+        &format!("break watch_thread_target.c:{line}"),
+        "run",
+        "continue",
+        "watch shared",
+    ]);
+    for (old, new) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)] {
+        let out = output_of(&mut session, &["continue"]);
+        assert_count(&out, "がトリガーされました: shared", 1);
+        assert_contains(&out, &format!("旧値 = {old:#x}\n  新値 = {new:#x}\n"));
+    }
+    // 子の終了を知らせる SIGCHLD でも一度停止する。
+    session.send(&["continue", "continue"]);
+    session.wait_for("プロセスは終了しました (code=0)", Duration::from_secs(10));
+    session.send(&["quit"]);
+    session.finish();
+}
