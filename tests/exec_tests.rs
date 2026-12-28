@@ -1270,3 +1270,43 @@ fn stepping_past_a_library_call_reports_a_watchpoint_hit_in_its_callback() {
         assert_not_contains(&session.finish(), "エラー:");
     }
 }
+
+/// TC-EXEC-30: `step`/`next`/`stepi`/`nexti` の途中でプロセスがシグナルで
+/// 強制終了しても、終了として1回だけ報告し、再実行できる。
+#[test]
+fn stepping_commands_report_a_kill_and_allow_a_rerun() {
+    let target = execution_target();
+    let line = marker_line(
+        include_str!("../examples/execution_target.c"),
+        "/* killed by SIGKILL */",
+    );
+    let at_line = format!("break execution_target.c:{line}");
+    let at_syscall = format!("break *{:#x}", instruction_address(&target, "kill_syscall"));
+    for (command, breakpoint) in [
+        ("step", &at_line),
+        ("next", &at_line),
+        ("stepi", &at_syscall),
+        ("nexti", &at_syscall),
+    ] {
+        let mut session = Session::spawn(&target, &["kill"]);
+        session.send(&["run", breakpoint]);
+        // 1回目の一時ブレークポイントなどが残っていれば、2回目の結果が変わる。
+        for _ in 0..2 {
+            let out = output_of(&mut session, &["continue", command]);
+            assert_count(&out, "ブレークポイントで停止:", 1);
+            assert_count(&out, "[プロセスはシグナル SIGKILL で終了しました]", 1);
+            assert_not_contains(&out, "エラー:");
+
+            let out = output_of(&mut session, &["info threads", command]);
+            assert_count(&out, "プロセスは実行されていません", 2);
+            assert_not_contains(&out, "ESRCH");
+
+            let out = output_of(&mut session, &["info breakpoints", "run"]);
+            // 一覧に残るのは、ユーザーが設定した1件だけ。
+            assert_count(&out, "(未実行)", 1);
+            assert_contains(&out, "プロセスを起動しました");
+        }
+        session.send(&["quit"]);
+        session.finish();
+    }
+}

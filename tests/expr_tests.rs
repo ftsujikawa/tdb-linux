@@ -836,6 +836,38 @@ fn unsigned_64_bit_operands_follow_c_comparison_and_arithmetic_rules() {
     assert_not_contains(&out, "Error:");
 }
 
+/// TC-EXPR-28: 符号なし64ビットの単項マイナス・真偽の判定・小数との演算も
+/// C と同じ結果になり、大きな値が負として扱われない。
+#[test]
+fn unsigned_64_bit_values_are_negated_tested_and_mixed_with_floats_like_c() {
+    let cases = [
+        ("-small", "0xfffffffffffffffb (18446744073709551611)"),
+        ("-big", "0x0000000000000001 (1)"),
+        ("-half", "0x8000000000000000 (9223372036854775808)"),
+        ("-(small - 5)", "0x0000000000000000 (0)"),
+        ("!half", "0x0000000000000000 (0)"),
+        ("!(small - 5)", "0x0000000000000001 (1)"),
+        ("half && 1", "0x0000000000000001 (1)"),
+        ("small - 5 && 1", "0x0000000000000000 (0)"),
+        ("small - 5 || big", "0x0000000000000001 (1)"),
+        ("small - 5 || small - 5", "0x0000000000000000 (0)"),
+        ("small * 0.5", "2.5"),
+        ("half * 1.0 > 0", "0x0000000000000001 (1)"),
+        (
+            "half * 1.0 == 9223372036854775808.0",
+            "0x0000000000000001 (1)",
+        ),
+    ];
+    let commands: Vec<String> = cases.iter().map(|(e, _)| format!("print {e}")).collect();
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    let out = at_unsigned_values(&commands);
+
+    for (expression, expected) in cases {
+        assert_contains(&out, &format!("\n{expression} = {expected}\n"));
+    }
+    assert_not_contains(&out, "Error:");
+}
+
 /// TC-EXPR-23: 64ビットに収まる整数リテラルは読め、収まらないものは
 /// tdb を終了させずにエラーになる。
 #[test]

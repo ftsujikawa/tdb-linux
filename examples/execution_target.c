@@ -7,6 +7,7 @@ extern void call_exit(int code);
 extern void exit_by_syscall(int code);
 extern void illegal_instruction(void);
 extern void call_through_memory(int *value);
+extern void kill_by_syscall(pid_t pid);
 
 /* Exact instruction boundaries for the machine-level stepping tests. */
 __asm__(
@@ -78,6 +79,16 @@ __asm__(
     "addq $136, %rsp\n"
     "ret\n"
     ".size call_through_memory, .-call_through_memory\n"
+    ".globl kill_by_syscall\n"
+    ".type kill_by_syscall, @function\n"
+    "kill_by_syscall:\n"
+    "movl $9, %esi\n"
+    "movl $62, %eax\n"
+    ".globl kill_syscall\n"
+    "kill_syscall:\n"
+    "syscall\n"
+    "ret\n"
+    ".size kill_by_syscall, .-kill_by_syscall\n"
     ".pushsection .rodata\n"
     ".p2align 3\n"
     "store_pointer: .quad store_value\n"
@@ -98,6 +109,12 @@ int main(int argc, char **argv)
 
     if (argc > 1 && argv[1][0] == 'i') {
         illegal_instruction();
+        return 2;
+    }
+
+    if (argc > 1 && argv[1][0] == 'k') {
+        pid_t self = getpid();
+        kill_by_syscall(self); /* killed by SIGKILL */
         return 2;
     }
 

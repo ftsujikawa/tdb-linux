@@ -147,6 +147,35 @@ fn incomplete_commands_report_usage_and_allow_the_next_command() {
     }
 }
 
+/// TC-MISC-04 (異常系): 引数の足りない `set`・`watch` や、数値でない要素数は
+/// 使い方を表示する。起動の前後とも、設定は変わらず次のコマンドを実行できる。
+#[test]
+fn missing_or_malformed_arguments_report_usage_without_changing_settings() {
+    let bad = [
+        "set x",
+        "set $rax",
+        "set print elements abc",
+        "set print elements -1",
+        "set print elements",
+        "watch",
+    ];
+    let mut script = vec!["set print elements 3"];
+    script.extend(bad);
+    script.push("run");
+    script.extend(bad);
+    script.extend(["show print", "info breakpoints", "print/d 123", "quit"]);
+    let out = run_script(&target_hello(), &[], &script);
+
+    assert_count(&out, "エラー: 使い方: set $<レジスタ名>=<式>", 4);
+    assert_count(&out, "エラー: 使い方: set print elements <数値>", 4);
+    assert_count(&out, "\n使い方: set print pretty on|off", 2);
+    assert_count(&out, "エラー: 使い方: watch <変数名>", 2);
+    assert_count(&out, "エラー:", 10);
+    assert_contains(&out, "print elements: 3\n");
+    assert_contains(&out, "ブレークポイントは設定されていません");
+    assert_contains(&out, "123 = 123");
+}
+
 #[test]
 fn thread_apply_all_propagates_quit_without_running_queued_commands() {
     let out = run_script(
