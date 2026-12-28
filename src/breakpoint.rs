@@ -3,7 +3,7 @@ use nix::sys::ptrace;
 use nix::unistd::Pid;
 use std::ffi::c_void;
 
-const INT3: u8 = 0xCC;
+pub const INT3: u8 = 0xCC;
 
 /// 1つのソフトウェアブレークポイント(int3)を表す。
 pub struct Breakpoint {

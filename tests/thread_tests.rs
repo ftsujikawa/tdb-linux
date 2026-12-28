@@ -408,3 +408,66 @@ fn line_steps_off_thread_function_end_stop_without_error() {
         assert_contains(&session.finish(), "プロセスは終了しました (code=0)");
     }
 }
+
+/// TC-THR-12: 未報告のまま別スレッドが停止しているブレークポイントを
+/// `delete` しても、そのスレッドは元の命令から正しく再開する。
+#[test]
+fn deleting_breakpoint_realigns_thread_stopped_on_it() {
+    // `lock` 中は、もう片方の停止が tdb 内部で検出済みの状態になる。
+    for locked in [false, true] {
+        let (mut session, focused, held) = stop_both_workers_in_tick();
+        if locked {
+            session.send(&[&format!("lock {focused}"), "continue"]);
+        }
+        let start = session.sync().len();
+        session.send(&["delete 1", "info threads"]);
+        let listing = session.sync()[start..].to_string();
+        // 停止位置は、1バイトずれずにブレークポイントのあった行を指す。
+        let held_line = listing
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{held}:")))
+            .unwrap_or_else(|| panic!("held thread is missing\n{listing}"));
+        let focused_line = listing.lines().find(|l| l.starts_with('*')).unwrap();
+        let location = |line: &str| line.split_once('(').unwrap().1.to_string();
+        assert!(
+            location(focused_line).starts_with(location(held_line).trim_end()),
+            "{listing}"
+        );
+
+        if locked {
+            session.send(&["unlock"]);
+        }
+        session.send(&["continue", "quit"]);
+        let out = session.finish()[start..].to_string();
+        assert_not_contains(&out, "停止 (SIGTRAP)");
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+    }
+}
+
+/// TC-THR-13: `nexti`/`next`/`up` が内部で使う一時ブレークポイントや、その
+/// 後に `delete` したブレークポイントで別スレッドが停止していても、対象
+/// プログラムは壊れずに最後まで実行される。
+#[test]
+fn temporary_breakpoints_do_not_corrupt_other_threads() {
+    let target = build_example("lock_target", "lock_target.c", &["-pthread"]);
+    let line = include_str!("../examples/lock_target.c")
+        .lines()
+        .position(|line| line.contains("return NULL;"))
+        .expect("worker should return NULL")
+        + 1;
+    for command in ["nexti", "next", "up"] {
+        let mut session = Session::spawn(&target, &[]);
+        session.send(&[&format!("break lock_target.c:{line}"), "run", "continue"]);
+        session.sync();
+        // もう片方のワーカーが同じ場所に達するのを待つ。
+        session.wait_millis(60);
+        session.send(&[command; 6]);
+        session.send(&["delete 1"]);
+        session.send(&["continue"; 10]);
+        session.send(&["quit"]);
+        let out = session.finish();
+        assert_not_contains(&out, "SIGILL");
+        assert_not_contains(&out, "SIGSEGV");
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+    }
+}

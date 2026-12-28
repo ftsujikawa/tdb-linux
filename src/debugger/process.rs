@@ -172,6 +172,11 @@ impl Debugger {
             if let Some(bp) = self.breakpoints.get_mut(&bp_addr) {
                 let _ = bp.enable(tid);
             }
+        } else if let Some(addr) = self.stale_removed_breakpoint_hit(tid, regs.rip) {
+            regs.rip = addr;
+            if registers::set_regs(tid, &regs).is_err() {
+                return;
+            }
         }
         let _ = ptrace::cont(tid, None);
     }
@@ -224,6 +229,8 @@ impl Debugger {
         let bp_addr = regs.rip.wrapping_sub(1);
         if self.breakpoints.contains_key(&bp_addr) {
             regs.rip = bp_addr;
+        } else if let Some(addr) = self.stale_removed_breakpoint_hit(tid, regs.rip) {
+            regs.rip = addr;
         }
         Ok(regs)
     }
@@ -374,6 +381,7 @@ impl Debugger {
             bail!("{}", t!("dbg.already_running"));
         }
         self.breakpoints.clear();
+        self.removed_breakpoints.clear();
         self.bp_ids.clear();
         self.exited = false;
         self.leak.reset_for_run();

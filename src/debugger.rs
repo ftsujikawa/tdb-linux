@@ -57,6 +57,10 @@ pub struct Debugger {
     /// PIE バイナリの実行時ロードベースアドレス(非PIEなら0)。
     load_bias: u64,
     breakpoints: HashMap<u64, Breakpoint>,
+    /// 取り除いたブレークポイントのアドレス。フォーカス外のスレッドが、
+    /// 取り除く前に `int3` を実行して未報告のまま停止していることがある。
+    /// その停止を後で検出したときに、rip を戻して再開するために使う。
+    removed_breakpoints: HashSet<u64>,
     /// `run` 前に指定されたシンボル名ブレークポイント。起動時に解決する。
     pending_breaks: Vec<(String, Option<String>)>,
     next_bp_id: u32,
@@ -145,6 +149,7 @@ impl Debugger {
             pid: None,
             load_bias: 0,
             breakpoints: HashMap::new(),
+            removed_breakpoints: HashSet::new(),
             pending_breaks: Vec::new(),
             next_bp_id: 1,
             bp_ids: HashMap::new(),

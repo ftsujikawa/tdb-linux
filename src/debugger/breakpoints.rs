@@ -1,10 +1,11 @@
 use super::{parse_addr, source_path_matches, Debugger, Watchpoint};
-use crate::breakpoint::Breakpoint;
+use crate::breakpoint::{Breakpoint, INT3};
 use crate::disasm;
 use crate::dwarf_info;
 use crate::elf_info::Symbol;
 use crate::registers;
 use anyhow::{anyhow, bail, Result};
+use nix::sys::ptrace;
 use nix::unistd::Pid;
 use rust_i18n::t;
 use std::path::PathBuf;
@@ -248,20 +249,55 @@ impl Debugger {
             .bp_ids
             .remove(&id)
             .ok_or_else(|| anyhow!("{}", t!("dbg.bp_not_found", id = id)))?;
-        if let Some(mut bp) = self.breakpoints.remove(&addr) {
-            if let Some(tid) = self.current_tid {
-                if !self.exited {
-                    bp.disable(tid)?;
-                    for &leader in &self.processes {
-                        if leader != tid {
-                            let _ = bp.remove_from(leader);
-                        }
-                    }
-                }
-            }
-        }
+        self.remove_breakpoint(addr)?;
         println!("{}", t!("dbg.bp_deleted", id = id));
         Ok(())
+    }
+
+    /// `addr` のブレークポイント(一時的なものを含む)をメモリと記録から
+    /// 取り除く。書き込みには ptrace 停止中のスレッドが必要なため、確実に
+    /// 停止しているフォーカス中のスレッドを使い、別プロセスのメモリにも
+    /// 反映するため他のスレッドからもベストエフォートで書き戻す。
+    pub(super) fn remove_breakpoint(&mut self, addr: u64) -> Result<()> {
+        let Some(mut bp) = self.breakpoints.remove(&addr) else {
+            return Ok(());
+        };
+        let Some(focus) = self.current_tid.filter(|_| !self.exited) else {
+            return Ok(());
+        };
+        // 元の命令自体が int3 なら、そこでの停止はプログラム自身のもの。
+        if bp.orig_byte() != INT3 {
+            self.removed_breakpoints.insert(addr);
+        }
+        for &tid in &self.threads {
+            if tid != focus {
+                let _ = bp.remove_from(tid);
+            }
+        }
+        bp.disable(focus)
+    }
+
+    /// スレッド `tid` が、既に取り除いたブレークポイントの `int3` を実行した
+    /// 直後で停止していれば、本来の命令のアドレスを返す。
+    pub(super) fn removed_breakpoint_hit(&self, tid: Pid, rip: u64) -> Option<u64> {
+        // `int3` による SIGTRAP の si_code (シングルステップ等と区別する)。
+        const SI_KERNEL: i32 = 0x80;
+        let addr = rip.wrapping_sub(1);
+        (self.removed_breakpoints.contains(&addr)
+            && !self.breakpoints.contains_key(&addr)
+            && ptrace::getsiginfo(tid)
+                .is_ok_and(|info| info.si_signo == libc::SIGTRAP && info.si_code == SI_KERNEL))
+        .then_some(addr)
+    }
+
+    /// `removed_breakpoint_hit` の、停止してから時間が経っているスレッド用。
+    /// 隣接するブレークポイントで報告済み(rip 補正済み)の停止と
+    /// 取り違えないよう、`rip` 自体がブレークポイントの場合は除く。
+    pub(super) fn stale_removed_breakpoint_hit(&self, tid: Pid, rip: u64) -> Option<u64> {
+        if self.breakpoints.contains_key(&rip) || self.removed_breakpoints.contains(&rip) {
+            return None;
+        }
+        self.removed_breakpoint_hit(tid, rip)
     }
 
     // ---- ウォッチポイント ----

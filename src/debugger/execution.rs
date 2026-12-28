@@ -112,9 +112,7 @@ impl Debugger {
             let result = self.cont();
             self.skip_target = prev_target;
             if !had_bp && !self.exited {
-                if let Some(mut bp) = self.breakpoints.remove(&ret_addr) {
-                    bp.disable(pid)?;
-                }
+                self.remove_breakpoint(ret_addr)?;
             }
             result
         } else {
@@ -328,10 +326,7 @@ impl Debugger {
             // rip がブレークポイント直後の1バイトずれた位置のままになる。
             if let Some(ret_addr) = temp_bp {
                 if !matches!(stop, StepStop::Exited | StepStop::Signaled) {
-                    let pid = self.pid()?;
-                    if let Some(mut bp) = self.breakpoints.remove(&ret_addr) {
-                        bp.disable(pid)?;
-                    }
+                    self.remove_breakpoint(ret_addr)?;
                 }
             }
 
@@ -463,9 +458,7 @@ impl Debugger {
             _ => {}
         }
         if !had_bp && !self.exited {
-            if let Some(mut bp) = self.breakpoints.remove(&ret_addr) {
-                bp.disable(pid)?;
-            }
+            self.remove_breakpoint(ret_addr)?;
         }
         Ok(true)
     }
@@ -505,9 +498,7 @@ impl Debugger {
         self.cont()?;
         self.skip_target = prev_target;
         if !had_bp && !self.exited {
-            if let Some(mut bp) = self.breakpoints.remove(&ret_addr) {
-                bp.disable(pid)?;
-            }
+            self.remove_breakpoint(ret_addr)?;
         }
         Ok(())
     }
@@ -574,6 +565,18 @@ impl Debugger {
                     // `lock` 中でロック対象以外のスレッドの停止(`lock` 時に
                     // 送った `SIGSTOP` によるものが典型)。報告せず、
                     // 停止させたままにする(再開しない)。
+                    continue;
+                }
+            }
+
+            if let WaitStatus::Stopped(tid, Signal::SIGTRAP) = status {
+                // 取り除く前のブレークポイントで停止していたスレッド。もう
+                // 停止する理由が無いので、元の命令から静かに再開する。
+                let mut regs = registers::get_regs(tid)?;
+                if let Some(addr) = self.removed_breakpoint_hit(tid, regs.rip) {
+                    regs.rip = addr;
+                    registers::set_regs(tid, &regs)?;
+                    self.resume_or_hold(tid);
                     continue;
                 }
             }

@@ -182,9 +182,7 @@ impl Debugger {
             _ => {}
         }
         if !had_bp && !self.exited {
-            if let Some(mut bp) = self.breakpoints.remove(&entry) {
-                bp.disable(pid)?;
-            }
+            self.remove_breakpoint(entry)?;
         }
         Ok(())
     }
@@ -193,27 +191,23 @@ impl Debugger {
     /// 取り除く。ユーザーが `break` で設置した実ブレークポイントと
     /// アドレスが重複している場合はそちらを優先し、取り除かない。
     pub(super) fn uninstall_leak_breakpoints(&mut self) {
-        let Some(tid) = self.current_tid else {
+        if self.current_tid.is_none() {
             self.leak.pending.clear();
             return;
-        };
+        }
         let entry_addrs: Vec<u64> = self.leak.entries.keys().copied().collect();
         for addr in entry_addrs {
             if self.bp_ids.values().any(|&a| a == addr) {
                 continue;
             }
-            if let Some(mut bp) = self.breakpoints.remove(&addr) {
-                let _ = bp.disable(tid);
-            }
+            let _ = self.remove_breakpoint(addr);
         }
         let pending_addrs: Vec<u64> = self.leak.pending.keys().copied().collect();
         for addr in pending_addrs {
             if self.bp_ids.values().any(|&a| a == addr) {
                 continue;
             }
-            if let Some(mut bp) = self.breakpoints.remove(&addr) {
-                let _ = bp.disable(tid);
-            }
+            let _ = self.remove_breakpoint(addr);
         }
         self.leak.pending.clear();
     }
@@ -411,9 +405,7 @@ impl Debugger {
         }
 
         if !self.bp_ids.values().any(|&a| a == addr) {
-            if let Some(mut bp) = self.breakpoints.remove(&addr) {
-                bp.disable(pid)?;
-            }
+            self.remove_breakpoint(addr)?;
         }
         Ok(())
     }
