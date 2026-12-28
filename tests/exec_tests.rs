@@ -1054,3 +1054,41 @@ fn line_steps_right_after_run_do_not_fail() {
         assert_contains(&out, "プロセスは終了しました (code=0)");
     }
 }
+
+/// TC-EXEC-22: 実行ファイルが見つからず `run` に失敗しても、実行中とは
+/// みなされず、`kill` しなくても再実行できる。ブレークポイントも残る。
+#[test]
+fn failed_run_can_be_retried_without_kill() {
+    let fixture = build_example("break_target_no_pie", "break_target.c", &["-no-pie"]);
+    let target = fixture.with_file_name(format!("rerun_target.{}", std::process::id()));
+    let moved = target.with_extension("moved");
+    let _ = std::fs::remove_file(&target);
+    std::fs::hard_link(&fixture, &target).unwrap();
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["break add"]);
+    let mut done = session.sync().len();
+
+    // 最初の起動でも、一度実行した後の再起動でも同じように回復する。
+    for _ in 0..2 {
+        std::fs::rename(&target, &moved).unwrap();
+        session.send(&["run", "run", "continue", "info threads"]);
+        let out = session.sync();
+        std::fs::rename(&moved, &target).unwrap();
+        let failed = &out[done..];
+        assert_count(failed, "エラー: 予期しない初回停止状態: Exited(", 2);
+        assert_count(failed, "エラー: プロセスは実行されていません", 2);
+        assert_not_contains(failed, "既にプロセスは実行中です");
+        done = out.len();
+
+        session.send(&["run", "continue", "continue", "continue", "continue"]);
+        let out = session.sync();
+        let retried = &out[done..];
+        assert_count(retried, "ブレークポイントで停止:", 3);
+        assert_contains(retried, "プロセスは終了しました (code=0)");
+        assert_not_contains(retried, "エラー:");
+        done = out.len();
+    }
+    session.send(&["quit"]);
+    session.finish();
+    std::fs::remove_file(&target).unwrap();
+}

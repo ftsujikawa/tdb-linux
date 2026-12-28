@@ -382,7 +382,6 @@ impl Debugger {
         }
         // ブレークポイントは、起動後に `reinstall_breakpoints` で設置し直す。
         self.removed_breakpoints.clear();
-        self.exited = false;
         self.leak.reset_for_run();
         self.watchpoints = [None, None, None, None];
         self.wp_ids.clear();
@@ -411,30 +410,15 @@ impl Debugger {
             }
             ForkResult::Parent { child } => {
                 self.pid = Some(child);
+                self.exited = false;
                 self.current_tid = Some(child);
                 DEBUGGEE_PID.store(child.as_raw(), Ordering::SeqCst);
-                match waitpid(child, None)? {
-                    WaitStatus::Stopped(_, Signal::SIGTRAP) => {}
-                    other => bail!(
-                        "{}",
-                        t!("dbg.unexpected_initial_stop", other = other : {:?})
-                    ),
+                if let Err(err) = self.prepare_started_child(child) {
+                    // 起動できなかった子を実行中とみなし続けると、次の `run` を
+                    // 受け付けられなくなる。
+                    self.terminate();
+                    return Err(err);
                 }
-                // 新規スレッド (pthread_create 等の clone(2)) に加え、
-                // fork(2)/vfork(2) による子プロセスも自動的に ptrace
-                // アタッチさせ、`wait_and_report` の
-                // `waitpid(None, __WALL)` で検出できるようにする。
-                // EXITKILL は、tdb が SIGKILL 等で `kill` を経ずに終了しても
-                // デバッグ対象を取り残さないためのもの。ptrace オプションは
-                // 自動アタッチされたスレッド/子プロセスにも引き継がれる。
-                ptrace::setoptions(
-                    child,
-                    Options::PTRACE_O_TRACECLONE
-                        | Options::PTRACE_O_TRACEFORK
-                        | Options::PTRACE_O_TRACEVFORK
-                        | Options::PTRACE_O_EXITKILL,
-                )
-                .context("failed to set ptrace options")?;
                 // `register_thread` は使わない: メインスレッドの初回停止は
                 // 直前の `waitpid` で既に消化済みのため、
                 // `pending_initial_stop` に入れて二重に読み飛ばしては
@@ -483,6 +467,40 @@ impl Debugger {
         Ok(())
     }
 
+    /// 起動した子が `execv` 直後の停止に達するのを待ち、ptrace の
+    /// オプションを設定する。
+    fn prepare_started_child(&mut self, child: Pid) -> Result<()> {
+        match waitpid(child, None)? {
+            WaitStatus::Stopped(_, Signal::SIGTRAP) => {}
+            other => {
+                if matches!(other, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
+                    // 刈り取り済みの pid にはシグナルを送らない。
+                    self.mark_exited();
+                }
+                bail!(
+                    "{}",
+                    t!("dbg.unexpected_initial_stop", other = other : {:?})
+                )
+            }
+        }
+        // 新規スレッド (pthread_create 等の clone(2)) に加え、
+        // fork(2)/vfork(2) による子プロセスも自動的に ptrace
+        // アタッチさせ、`wait_and_report` の
+        // `waitpid(None, __WALL)` で検出できるようにする。
+        // EXITKILL は、tdb が SIGKILL 等で `kill` を経ずに終了しても
+        // デバッグ対象を取り残さないためのもの。ptrace オプションは
+        // 自動アタッチされたスレッド/子プロセスにも引き継がれる。
+        ptrace::setoptions(
+            child,
+            Options::PTRACE_O_TRACECLONE
+                | Options::PTRACE_O_TRACEFORK
+                | Options::PTRACE_O_TRACEVFORK
+                | Options::PTRACE_O_EXITKILL,
+        )
+        .context("failed to set ptrace options")?;
+        Ok(())
+    }
+
     fn detect_load_bias(&self) -> Result<u64> {
         let pid = self.pid()?;
         let path = format!("/proc/{pid}/auxv");
@@ -509,6 +527,13 @@ impl Debugger {
     }
 
     pub fn kill(&mut self) -> Result<()> {
+        self.terminate();
+        println!("{}", t!("dbg.process_killed"));
+        Ok(())
+    }
+
+    /// デバッグ対象が残っていれば強制終了し、プロセスの記録を消す。
+    fn terminate(&mut self) {
         if let Some(pid) = self.pid {
             if !self.exited {
                 // `ptrace::kill`(`PTRACE_KILL`)は非推奨で信頼できないため、
@@ -544,8 +569,6 @@ impl Debugger {
         self.pending_initial_stop.clear();
         self.locked_tid = None;
         self.processes.clear();
-        println!("{}", t!("dbg.process_killed"));
-        Ok(())
     }
 
     pub fn program_path(&self) -> &Path {
