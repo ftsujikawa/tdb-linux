@@ -12,6 +12,19 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// x87 の拡張精度 (`long double`) のうち、値を持つ先頭のバイト数。残りは詰め物。
+const X87_EXTENDED_SIZE: usize = 10;
+
+/// 下位8バイトだけを読み書きして誤った値にしないよう、未対応の型を報告する。
+fn unsupported_value_type(ty: &dwarf_info::TypeInfo) -> String {
+    t!(
+        "dbg.unsupported_value_type",
+        name = ty.type_name(),
+        size = ty.byte_size()
+    )
+    .to_string()
+}
+
 impl Debugger {
     /// `center_line` を中心に前後3行(計最大7行)のソースコードを表示する。
     /// 現在行の行番号の前に `>` の印を付ける。ファイルが読めない、または
@@ -606,7 +619,15 @@ impl Debugger {
                 encoding,
                 ..
             } => {
-                let size = (*byte_size as usize).clamp(1, 8);
+                if *byte_size > 8 {
+                    if !ty.is_x87_extended() {
+                        bail!("{}", unsupported_value_type(ty));
+                    }
+                    let bytes = self.read_location(&addr, X87_EXTENDED_SIZE)?;
+                    let value = registers::decode_x87_extended(bytes.as_slice().try_into()?);
+                    return Ok(expr::Value::Float(value));
+                }
+                let size = (*byte_size as usize).max(1);
                 let bytes = self.read_location(&addr, size)?;
                 if *encoding == DW_ATE_FLOAT {
                     let f = if size == 4 {
@@ -649,7 +670,8 @@ impl Debugger {
 
     /// `addr` に `value` を `ty` に従って書き込む。整数型の場合は
     /// `DW_AT_byte_size` ぶんだけ、浮動小数点数の場合は IEEE754 のビット列
-    /// (4バイトなら `f32`、それ以外は `f64`)に変換して書き込む。構造体
+    /// (4バイトなら `f32`、8バイトなら `f64`、`long double` なら x87 の
+    /// 拡張精度)に変換して書き込む。それ以外の8バイトを超える数値型や構造体
     /// そのもの/不明な型への書き込みは対応していない。
     fn write_typed_value(
         &self,
@@ -665,7 +687,14 @@ impl Debugger {
                 encoding,
                 ..
             } => {
-                let size = (*byte_size as usize).clamp(1, 8);
+                if *byte_size > 8 {
+                    if !ty.is_x87_extended() {
+                        bail!("{}", unsupported_value_type(ty));
+                    }
+                    let bytes = registers::encode_x87_extended(value.as_f64());
+                    return self.write_location(&addr, &bytes);
+                }
+                let size = (*byte_size as usize).max(1);
                 let bytes: Vec<u8> = if *encoding == DW_ATE_FLOAT {
                     if size == 4 {
                         (value.as_f64() as f32).to_ne_bytes().to_vec()

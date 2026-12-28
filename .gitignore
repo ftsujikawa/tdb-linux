@@ -13,5 +13,6 @@
 /examples/tail_call_target
 /examples/large_array_target
 /examples/unsigned_target
+/examples/wide_target
 /examples/.*.tmp.*
 /examples/.*.build.lock

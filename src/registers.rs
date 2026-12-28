@@ -200,41 +200,60 @@ pub fn set_st_bytes(fpregs: &mut FpRegs, i: usize, bytes: &[u8; 10]) {
 }
 
 /// `f64` を x87 80bit拡張精度浮動小数点数のバイト列に変換する
-/// (`decode_x87_extended` の逆変換。表示側と対をなす簡易実装で、非正規化数・
-/// NaN・無限大等の細かい扱いはしない)。
+/// (`decode_x87_extended` の逆変換)。拡張精度のほうが範囲・精度とも広いため、
+/// 非正規化数・無限大・NaN・負のゼロを含め、値は正確に保たれる。
 pub fn encode_x87_extended(value: f64) -> [u8; 10] {
-    if value == 0.0 {
-        return [0u8; 10];
-    }
-    let sign: u16 = if value.is_sign_negative() { 1 } else { 0 };
-    let abs = value.abs();
-    let exponent = abs.log2().floor() as i32;
-    // 仮数の bit63 を明示的な整数部ビットとして持たせる(暗黙の1ビットではない)。
-    let mantissa = (abs / 2f64.powi(exponent - 63)).round() as u64;
-    let se: u16 = (sign << 15) | ((exponent + 16383) as u16 & 0x7fff);
+    // 仮数の bit63 は明示的な整数部ビット(f64 と違い暗黙の1ビットではない)。
+    const INTEGER_BIT: u64 = 1 << 63;
+    let bits = value.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    let (exponent, mantissa) = match (exponent, fraction) {
+        (0, 0) => (0, 0),
+        (0, _) => {
+            // f64 の非正規化数 (fraction * 2^-1074) は、拡張精度では正規化数になる。
+            let shift = fraction.leading_zeros();
+            (16383 - 1011 - shift as i32, fraction << shift)
+        }
+        (0x7ff, _) => (0x7fff, INTEGER_BIT | (fraction << 11)),
+        _ => (exponent - 1023 + 16383, INTEGER_BIT | (fraction << 11)),
+    };
     let mut bytes = [0u8; 10];
     bytes[0..8].copy_from_slice(&mantissa.to_le_bytes());
-    bytes[8..10].copy_from_slice(&se.to_le_bytes());
+    bytes[8..10].copy_from_slice(&(sign | exponent as u16).to_le_bytes());
     bytes
 }
 
 /// x87 の80bit拡張精度浮動小数点数(仮数64bit・符号1bit+指数15bit)を
-/// `f64` へ変換する(表示用の簡易変換。非正規化数・NaN・無限大の細かい
-/// 扱いはせず、通常の有限値をおおまかに再現できれば十分とする)。
-fn decode_x87_extended(bytes: &[u8; 10]) -> f64 {
+/// `f64` へ変換する。`f64` の精度に丸め、大きすぎる値は無限大、小さすぎる
+/// 値は0になる。
+pub fn decode_x87_extended(bytes: &[u8; 10]) -> f64 {
+    const STEP: i32 = 1000;
     let mantissa = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
     let sign_exp = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
-    let sign = (sign_exp >> 15) & 1;
-    let exponent = (sign_exp & 0x7fff) as i32;
-    if exponent == 0 && mantissa == 0 {
-        return if sign == 1 { -0.0 } else { 0.0 };
-    }
-    // 仮数の bit63 が明示的な整数部ビット(暗黙の1ビットではない)。
-    let value = (mantissa as f64) * 2f64.powi(exponent - 16383 - 63);
-    if sign == 1 {
-        -value
+    let exponent = i32::from(sign_exp & 0x7fff);
+    let magnitude = if exponent == 0x7fff {
+        // 整数部ビット以外がすべて0なら無限大。
+        if mantissa << 1 == 0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        }
     } else {
-        value
+        // 2^n が f64 の範囲を超えても途中の値を失わないよう、分けて掛ける。
+        let mut value = mantissa as f64;
+        let mut scale = exponent - 16383 - 63;
+        while scale.abs() > STEP {
+            value *= 2f64.powi(STEP * scale.signum());
+            scale -= STEP * scale.signum();
+        }
+        value * 2f64.powi(scale)
+    };
+    if sign_exp >> 15 == 1 {
+        -magnitude
+    } else {
+        magnitude
     }
 }
 
@@ -292,4 +311,63 @@ pub fn dump_fpregs(fpregs: &FpRegs) -> String {
     }
     lines.push(format!("mxcsr {:#010x}", fpregs.mxcsr));
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_x87_extended, encode_x87_extended};
+
+    fn bytes(sign_exponent: u16, mantissa: u64) -> [u8; 10] {
+        let mut bytes = [0; 10];
+        bytes[..8].copy_from_slice(&mantissa.to_le_bytes());
+        bytes[8..].copy_from_slice(&sign_exponent.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn x87_encoding_matches_known_bit_patterns() {
+        for (value, sign_exponent, mantissa) in [
+            (0.0, 0, 0),
+            (-0.0, 0x8000, 0),
+            (1.5, 0x3fff, 0xc000_0000_0000_0000),
+            (-2.0, 0xc000, 0x8000_0000_0000_0000),
+            (f64::INFINITY, 0x7fff, 0x8000_0000_0000_0000),
+        ] {
+            assert_eq!(
+                encode_x87_extended(value),
+                bytes(sign_exponent, mantissa),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn x87_conversion_round_trips_every_kind_of_f64() {
+        for value in [
+            0.0,
+            -0.0,
+            0.1,
+            -1.5,
+            1.0 - f64::EPSILON / 2.0, // 1 の直前。log2 では指数を誤る。
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1), // 最小の非正規化数
+            -f64::from_bits((1 << 52) - 1),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let decoded = decode_x87_extended(&encode_x87_extended(value));
+            assert_eq!(decoded.to_bits(), value.to_bits(), "{value:e}");
+        }
+        assert!(decode_x87_extended(&encode_x87_extended(f64::NAN)).is_nan());
+    }
+
+    #[test]
+    fn x87_values_outside_the_f64_range_become_infinity_or_zero() {
+        const ONE: u64 = 1 << 63;
+        assert_eq!(decode_x87_extended(&bytes(0x7ffe, ONE)), f64::INFINITY);
+        assert_eq!(decode_x87_extended(&bytes(0xfffe, ONE)), f64::NEG_INFINITY);
+        assert_eq!(decode_x87_extended(&bytes(0x0001, ONE)), 0.0);
+    }
 }

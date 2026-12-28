@@ -73,6 +73,14 @@ impl TypeInfo {
         }
     }
 
+    /// x87 の80bit拡張精度で表される型かどうか。同じ16バイトの浮動小数点数型
+    /// でも `_Float128` は形式が異なるため、型名で区別する。
+    pub fn is_x87_extended(&self) -> bool {
+        matches!(self, TypeInfo::Base { encoding, name, .. }
+            if *encoding == gimli::DW_ATE_float.0
+                && matches!(name.as_str(), "long double" | "_Float64x"))
+    }
+
     /// `set print pretty on` での型情報表示に使う、人間向けの型名
     /// (`int`, `struct Point`, `struct Point *`, `int[3]` 等)。
     pub fn type_name(&self) -> String {

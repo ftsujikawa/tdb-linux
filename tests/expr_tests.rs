@@ -899,3 +899,84 @@ fn breakpoint_condition_compares_unsigned_64_bit_values() {
     assert_contains(&out, "\ni = 1\n");
     assert_not_contains(&out, "Error:");
 }
+
+/// `wide_target.c` の変数が初期化された位置で停止して `commands` を実行する。
+fn at_wide_values(commands: &[&str]) -> String {
+    let target = build_example("wide_target", "wide_target.c", &[]);
+    let line = include_str!("../examples/wide_target.c")
+        .lines()
+        .position(|line| line.contains("/* inspect wide values */"))
+        .expect("inspection line should exist")
+        + 1;
+    let bp = format!("break wide_target.c:{line}");
+    let mut script = vec!["lang en", &bp, "run", "continue"];
+    script.extend_from_slice(commands);
+    script.push("quit");
+    run_script(&target, &[], &script)
+}
+
+/// TC-EXPR-26: `long double` を、変数・ポインタ・配列・構造体のどれからでも
+/// 正しく読み書きできる。
+#[test]
+fn long_double_values_can_be_read_and_written() {
+    let out = at_wide_values(&[
+        "print positive",
+        "print negative",
+        "print huge",
+        "print *ptr",
+        "print item",
+        "print positive + 1",
+        "set positive = -2.5",
+        "set array[1] = 0.1",
+        "set item.value = 1",
+        "set negative = 6",
+        "print positive",
+        "print ptr[1]",
+        "print item",
+        "continue",
+    ]);
+
+    for expected in [
+        "\npositive = 1.5\n",
+        "\nnegative = -0.1\n",
+        "\nhuge = inf\n",
+        "\n*ptr = 2.25\n",
+        "\nitem = {before = 11, value = 3.5, after = 22}\n",
+        "\npositive + 1 = 2.5\n",
+        "\npositive = -2.5\n",
+        "\nptr[1] = 0.1\n",
+        "\nitem = {before = 11, value = 1, after = 22}\n",
+        // 対象プログラムも、書き換えた値をすべて読めれば0で終了する。
+        "Process exited (code=0)",
+    ] {
+        assert_contains(&out, expected);
+    }
+    assert_not_contains(&out, "Error:");
+}
+
+/// TC-EXPR-27: 対応していない16バイトの型は、下位8バイトだけを読み書き
+/// せずエラーにする。
+#[test]
+fn unsupported_wide_types_are_rejected_without_partial_access() {
+    let out = at_wide_values(&[
+        "print integer",
+        "set integer = 5",
+        "print above_64_bits",
+        "set above_64_bits = 1",
+        "print quad",
+        "set quad = 1",
+        "show locals",
+        // 残りの変数を期待値にして、対象プログラムに値を確認させる。
+        "set positive = -2.5",
+        "set array[1] = 0.1",
+        "set item.value = 1",
+        "set negative = 6",
+        "continue",
+    ]);
+
+    assert_count(&out, "Error:", 6);
+    assert_count(&out, "integer = <error: Reading and writing values", 1);
+    assert_contains(&out, "type '_Float128' (16 bytes) is not supported");
+    assert_contains(&out, "\nchanged = 0\n");
+    assert_contains(&out, "Process exited (code=0)");
+}

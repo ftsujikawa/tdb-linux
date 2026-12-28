@@ -470,6 +470,9 @@ dbg.not_struct_or_pointer:
 dbg.not_array_or_pointer:
   ja: "'%{name}' は配列でもポインタでもないため、'[%{idx}]' を評価できません"
   en: "'%{name}' is neither an array nor a pointer, cannot evaluate '[%{idx}]'"
+dbg.unsupported_value_type:
+  ja: "型 '%{name}' (%{size} バイト) の値の読み書きには対応していません"
+  en: "Reading and writing values of type '%{name}' (%{size} bytes) is not supported"
 dbg.write_unsupported_type:
   ja: "この型への書き込みには対応していません"
   en: "Writing to this type is not supported"
