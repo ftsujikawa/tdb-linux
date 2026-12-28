@@ -1,3 +1,4 @@
+use nix::unistd::Pid;
 use std::collections::HashMap;
 
 /// 追跡対象のヒープアロケータ関数の種類。
@@ -58,6 +59,10 @@ pub struct LeakTracker {
     pub entries: HashMap<u64, AllocFn>,
     /// 戻りアドレス(実行時アドレス) -> そこで完了するはずの呼び出し情報。
     pub pending: HashMap<u64, PendingCall>,
+    /// ユーザーのブレークポイントと重なるエントリで停止中のスレッド ->
+    /// 記録済みのエントリのアドレス。その間にブレークポイントが削除されても、
+    /// 再開時に同じ呼び出しを二重に記録しないために使う。
+    pub recorded_stops: HashMap<Pid, u64>,
     /// 解放されていない確保: ポインタ(実行時アドレス) -> 確保情報。
     pub live: HashMap<u64, LiveAlloc>,
     pub total_allocs: u64,
@@ -77,6 +82,7 @@ impl LeakTracker {
     pub fn reset_for_run(&mut self) {
         self.entries.clear();
         self.pending.clear();
+        self.recorded_stops.clear();
         self.live.clear();
         self.total_allocs = 0;
         self.total_frees = 0;

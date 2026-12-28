@@ -289,6 +289,9 @@ impl Debugger {
         if let Some(func) = self.leak.entries.get(&addr).copied() {
             self.on_alloc_entry(func)?;
             let is_user_bp = self.bp_ids.values().any(|&a| a == addr);
+            if is_user_bp {
+                self.leak.recorded_stops.insert(self.pid()?, addr);
+            }
             return Ok(!is_user_bp);
         }
         if self.leak.pending.contains_key(&addr) {

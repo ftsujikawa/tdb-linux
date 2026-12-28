@@ -379,3 +379,24 @@ fn leak_off_forgets_the_allocation_in_progress() {
     assert_contains(&out, "leak_target.c:24)");
     assert_not_contains(&out, "leak_target.c:23)");
 }
+
+/// TC-LEAK-14: `free` の先頭で停止中にブレークポイントを削除してから再開
+/// しても、同じ `free` を二重に数えて「追跡外への free」と報告しない。
+#[test]
+fn deleting_breakpoint_while_stopped_at_free_does_not_count_it_twice() {
+    let target = static_leak_target();
+    let free = function_address(&target, "free");
+    for resume in [&["continue"][..], &["stepi", "continue"]] {
+        let mut session = Session::spawn(&target, &[]);
+        session.send(&["leak on", "break leak_target.c:33", "run", "continue"]);
+        session.send(&[&format!("break *{free}"), "continue"]);
+        let start = session.sync().len();
+        session.send(&["delete 2"]).send(resume);
+        session.send(&["leaks", "quit"]);
+        let out = session.finish()[start..].to_string();
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+        assert_not_contains(&out, "追跡外のポインタへの free");
+        assert_not_contains(&out, "leak_target.c:22)");
+        assert_contains(&out, "leak_target.c:23)");
+    }
+}

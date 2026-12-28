@@ -32,32 +32,31 @@ impl Debugger {
     fn step_over_current_breakpoint(&mut self) -> Result<Option<String>> {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
-        if let Some(bp) = self.breakpoints.get_mut(&regs.rip) {
-            if bp.enabled {
-                bp.disable(pid)?;
-                ptrace::step(pid, None)?;
-                match waitpid(pid, None)? {
-                    WaitStatus::Exited(tid, code) => {
-                        self.mark_thread_exited(tid);
-                        println!("{}", t!("dbg.process_exited", code = code));
-                        return Ok(None);
-                    }
-                    WaitStatus::Stopped(_, Signal::SIGTRAP) => {
-                        if let Some(msg) = self.check_watchpoint_hit()? {
-                            if let Some(bp) = self.breakpoints.get_mut(&regs.rip) {
-                                bp.enable(pid)?;
-                            }
-                            return Ok(Some(msg));
-                        }
-                    }
-                    _ => {}
-                }
-                if let Some(bp) = self.breakpoints.get_mut(&regs.rip) {
-                    bp.enable(pid)?;
-                }
-            }
+        // 停止中に削除されたブレークポイントの位置に追跡用のものを設置し直すと、
+        // 記録済みの `free` 等にもう一度当たるため、ここで通り過ぎておく。
+        let recorded = self.leak.recorded_stops.remove(&pid) == Some(regs.rip);
+        let bp = self.breakpoints.get_mut(&regs.rip).filter(|bp| bp.enabled);
+        if bp.is_none() && !recorded {
+            return Ok(None);
         }
-        Ok(None)
+        if let Some(bp) = bp {
+            bp.disable(pid)?;
+        }
+        ptrace::step(pid, None)?;
+        let mut watchpoint = None;
+        match waitpid(pid, None)? {
+            WaitStatus::Exited(tid, code) => {
+                self.mark_thread_exited(tid);
+                println!("{}", t!("dbg.process_exited", code = code));
+                return Ok(None);
+            }
+            WaitStatus::Stopped(_, Signal::SIGTRAP) => watchpoint = self.check_watchpoint_hit()?,
+            _ => {}
+        }
+        if let Some(bp) = self.breakpoints.get_mut(&regs.rip) {
+            bp.enable(pid)?;
+        }
+        Ok(watchpoint)
     }
 
     /// ウォッチポイントのトリガー報告メッセージを表示し、現在の停止位置
@@ -126,6 +125,7 @@ impl Debugger {
     /// (`step_over_current_breakpoint` と違い、常にちょうど1命令だけ進む)。
     fn single_step_raw(&mut self) -> Result<WaitStatus> {
         let pid = self.pid()?;
+        self.leak.recorded_stops.remove(&pid);
         let regs = registers::get_regs(pid)?;
         let at_bp = self
             .breakpoints
