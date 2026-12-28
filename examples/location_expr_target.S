@@ -330,6 +330,40 @@ typed f64_sum,.Ldouble,.Ldouble,.double,8,1.5,binary_double 2.25,0x22
 typed type_mismatch,.Ldouble,.Lint,.long,4,1,binary_double 2.25,0x22
 typed float_shift,.Ldouble,.Ldouble,.double,8,1.5,binary_double 1.0,0x24
 typed int_to_double,.Ldouble,.Lint,.long,4,3,convert .Ldouble
+/* Signed operands must keep their sign when converted to floating point. */
+typed negative_i8_to_double,.Ldouble,.Lint8,.byte,1,-128,convert .Ldouble
+typed negative_i32_to_double,.Ldouble,.Lint,.long,4,-3,convert .Ldouble
+typed minimum_i32_to_double,.Ldouble,.Lint,.long,4,0x80000000,convert .Ldouble
+typed minimum_i64_to_double,.Ldouble,.Llong,.quad,8,0x8000000000000000,convert .Ldouble
+typed negative_i16_to_float,.Lfloat,.Lshort,.short,2,-300,convert .Lfloat
+typed maximum_u32_to_double,.Ldouble,.Luint,.long,4,0xffffffff,convert .Ldouble
+typed maximum_u64_to_double,.Ldouble,.Lulong,.quad,8,0xffffffffffffffff,convert .Ldouble
+typed zero_to_double,.Ldouble,.Lint,.long,4,0,convert .Ldouble
+typed negative_float_to_double,.Ldouble,.Lfloat,.float,4,-1.5,convert .Ldouble
+/* Branch over one conversion and into another: both targets must move.
+ * -3; lit1; bra 2f; convert; (skipped) neg; 2: convert; neg */
+.macro branching_operators
+.byte 0x31,0x28
+.short 992f-991f
+991:
+    convert .Ldouble
+.byte 0x1f
+992:
+    convert .Ldouble
+.byte 0x1f
+.endm
+.macro branching_conversion
+.uleb128 3
+.asciz "branching_conversion"
+.long .Ldouble-.Lcu
+.uleb128 996f-995f
+995:
+    operand .Lint,.long,4,-3
+    branching_operators
+.byte 0x9f
+996:
+.endm
+branching_conversion
 typed converted_255,.Lbyte,.Lint,.long,4,255,convert .Luint8
 typed converted_256,.Lbyte,.Lint,.long,4,256,convert .Luint8
 /* DW_OP_deref_type and DW_OP_regval_type. */

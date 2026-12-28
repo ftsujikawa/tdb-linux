@@ -1035,3 +1035,49 @@ mod value_boundary_cases {
         assert_contains(&out, "Variable value is unavailable at this PC");
     }
 }
+
+/// 整数から浮動小数点数への変換 (`DW_OP_convert`)。
+mod float_conversion_cases {
+    use super::*;
+
+    fn check(cases: &[(&str, &str)]) {
+        let commands: Vec<String> = cases
+            .iter()
+            .map(|(name, _)| format!("print {name}"))
+            .collect();
+        let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+        let out = at_expression_start(&commands);
+        for (name, value) in cases {
+            assert_contains(&out, &format!("{name} = {value}\n"));
+        }
+        assert_not_contains(&out, "Error:");
+    }
+
+    #[test]
+    fn negative_integers_keep_their_sign_when_converted_to_floating_point() {
+        check(&[
+            ("negative_i8_to_double", "-128"),
+            ("negative_i16_to_float", "-300"),
+            ("negative_i32_to_double", "-3"),
+            ("minimum_i32_to_double", "-2147483648"),
+            ("minimum_i64_to_double", "-9223372036854776000"),
+        ]);
+    }
+
+    #[test]
+    fn nonnegative_and_floating_point_operands_are_converted_directly() {
+        check(&[
+            ("zero_to_double", "0"),
+            ("int_to_double", "3"),
+            ("maximum_u32_to_double", "4294967295"),
+            ("maximum_u64_to_double", "18446744073709552000"),
+            ("negative_float_to_double", "-1.5"),
+        ]);
+    }
+
+    #[test]
+    fn branches_around_a_conversion_still_reach_their_targets() {
+        // 分岐で最初の変換と符号反転を飛ばし、2つ目の変換へ進む。
+        check(&[("branching_conversion", "3")]);
+    }
+}

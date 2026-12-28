@@ -190,6 +190,13 @@ impl Debugger {
         regs: &registers::Regs,
         allow_cfa: bool,
     ) -> Result<VariableLocation> {
+        let rewritten = rewrite_float_conversions(bytes, context.encoding, |offset| {
+            matches!(
+                self.dwarf.base_type(context, offset),
+                Ok(gimli::ValueType::F32 | gimli::ValueType::F64)
+            )
+        });
+        let bytes = rewritten.as_deref().unwrap_or(bytes);
         let expression = gimli::Expression(gimli::EndianSlice::new(bytes, gimli::LittleEndian));
         let mut evaluation = expression.evaluation(context.encoding);
         evaluation.set_max_iterations(4096);
@@ -439,6 +446,82 @@ impl VariableLocation {
             _ => bail!("{}", t!("dbg.location_unavailable")),
         }
     }
+}
+
+/// 浮動小数点数型への `DW_OP_convert` を、負の整数の符号を保つ命令列に
+/// 置き換える。置き換えるものが無い場合や、解析できない式の場合は `None`
+/// (元の式をそのまま評価し、不正な式のエラーもそこで報告する)。
+///
+/// gimli は整数を `u64` 経由で変換するため、-3 が 2^64-3 になってしまう。
+/// 評価中のスタックの型は取得できないので、命令列の中で場合分けする。
+/// 型を持たない値 (generic) は、DWARF の比較演算と同じく符号付きとみなす。
+fn rewrite_float_conversions(
+    bytes: &[u8],
+    encoding: gimli::Encoding,
+    is_float: impl Fn(gimli::UnitOffset<usize>) -> bool,
+) -> Option<Vec<u8>> {
+    use gimli::Operation;
+    const DUP: u8 = 0x12;
+    const MINUS: u8 = 0x1c;
+    const NEG: u8 = 0x1f;
+    const BRA: u8 = 0x28;
+    const LT: u8 = 0x2d;
+    const SKIP: u8 = 0x2f;
+    const CONVERT: u8 = 0xa8;
+
+    let mut reader = gimli::EndianSlice::new(bytes, gimli::LittleEndian);
+    let mut output = Vec::new();
+    let mut found = false;
+    // 元の命令の位置 -> 置き換え後の位置 (分岐先の補正に使う)。
+    let mut positions = std::collections::HashMap::new();
+    let mut branches = Vec::new();
+    while !reader.is_empty() {
+        let start = bytes.len() - reader.len();
+        let operation = Operation::parse(&mut reader, encoding).ok()?;
+        let end = bytes.len() - reader.len();
+        let raw = &bytes[start..end];
+        positions.insert(start, output.len());
+        match operation {
+            Operation::Convert { base_type } if is_float(base_type) => {
+                found = true;
+                let len = i16::try_from(raw.len()).ok()?;
+                let branch = |code: &mut Vec<u8>, opcode, distance: i16| {
+                    code.push(opcode);
+                    code.extend(distance.to_le_bytes());
+                };
+                // x < 0 (x - x は x と同じ型の 0) なら negative へ。
+                output.extend([DUP, DUP, DUP, MINUS, LT]);
+                branch(&mut output, BRA, len + 3);
+                // direct: 0以上の値と浮動小数点数は、そのまま変換できる。
+                output.extend(raw);
+                branch(&mut output, SKIP, 13 + len);
+                // negative: generic に変換すると、負の整数は0以外、負の
+                // 浮動小数点数は0になる。後者は direct へ戻る。
+                output.extend([DUP, CONVERT, 0]);
+                branch(&mut output, BRA, 3);
+                branch(&mut output, SKIP, -(len + 12));
+                // 負の整数: 64ビットの絶対値を変換してから符号を戻す。
+                output.extend([CONVERT, 0, NEG]);
+                output.extend(raw);
+                output.push(NEG);
+            }
+            Operation::Skip { target } | Operation::Bra { target } => {
+                let target = end.checked_add_signed(target.into())?;
+                output.extend(raw);
+                branches.push((output.len(), target));
+            }
+            _ => output.extend(raw),
+        }
+    }
+    if !found {
+        return None;
+    }
+    positions.insert(bytes.len(), output.len());
+    for (end, target) in branches {
+        let distance = *positions.get(&target)? as i64 - end as i64;
+        output[end - 2..end].copy_from_slice(&i16::try_from(distance).ok()?.to_le_bytes());
+    }
+    Some(output)
 }
 
 fn location_error(err: gimli::Error) -> anyhow::Error {
