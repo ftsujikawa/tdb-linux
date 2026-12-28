@@ -32,8 +32,8 @@ impl Debugger {
         let id = self.next_bp_id;
         if let Some(hex) = spec.strip_prefix('*') {
             let addr = parse_addr(hex)?;
-            // 実行時アドレスは起動するまで決まらず、`start` は設置済みの
-            // ブレークポイントを破棄するため、起動前には受け付けない。
+            // 実行時アドレスは起動するまで決まらないため、実行中以外は
+            // 受け付けない。
             if !self.is_running() {
                 bail!("{}", t!("dbg.bp_addr_needs_process"));
             }
@@ -203,6 +203,38 @@ impl Debugger {
                 addr = format!("{:#x}", addr)
             )
         );
+        Ok(())
+    }
+
+    /// 前回の実行で設定したブレークポイントを、番号と条件を保ったまま、
+    /// 起動直後のプロセスに設置し直す。追跡用などの一時的なものは破棄する。
+    /// 共有ライブラリ内のように、起動直後にはまだマップされていない
+    /// アドレスには設置できないため、警告を表示して取り除く。
+    pub(super) fn reinstall_breakpoints(&mut self, previous_bias: u64) -> Result<()> {
+        let pid = self.pid()?;
+        let mut previous = std::mem::take(&mut self.breakpoints);
+        let mut ids: Vec<_> = self.bp_ids.drain().collect();
+        ids.sort_unstable();
+        for (id, old_addr) in ids {
+            let addr = self.runtime_addr(old_addr.wrapping_sub(previous_bias));
+            let mut bp = Breakpoint::new(addr);
+            bp.condition = previous.remove(&old_addr).and_then(|bp| bp.condition);
+            match bp.enable(pid) {
+                Ok(()) => {
+                    self.bp_ids.insert(id, addr);
+                    self.breakpoints.insert(addr, bp);
+                }
+                Err(err) => eprintln!(
+                    "{}",
+                    t!(
+                        "dbg.bp_reinstall_failed",
+                        id = id,
+                        addr = format!("{:#x}", addr),
+                        err = err
+                    )
+                ),
+            }
+        }
         Ok(())
     }
 

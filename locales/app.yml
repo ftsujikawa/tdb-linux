@@ -275,6 +275,9 @@ dbg.unexpected_initial_stop:
 dbg.bp_install_failed_named:
   ja: "警告: ブレークポイント '%{spec}' の設置に失敗しました: %{err}"
   en: "Warning: failed to set breakpoint '%{spec}': %{err}"
+dbg.bp_reinstall_failed:
+  ja: "警告: ブレークポイント %{id} (%{addr}) を再設置できないため、削除しました: %{err}"
+  en: "Warning: breakpoint %{id} (%{addr}) could not be set again and was deleted: %{err}"
 dbg.pending_break_deferred:
   ja: "(未実行のため、'run' 実行時に '%{spec}' を解決します)"
   en: "(Not running yet -- '%{spec}' will be resolved when 'run' is executed)"

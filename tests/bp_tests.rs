@@ -717,3 +717,104 @@ fn address_breakpoint_is_rejected_unless_the_process_is_running() {
     assert_count(&out, error, 3);
     assert_count(&out, "ブレークポイントは設定されていません", 2);
 }
+
+/// TC-BP-13: 終了後や `kill` 後に `run` し直しても、ブレークポイントは番号・
+/// アドレス・条件を保って引き継がれる。削除したものは復活しない。
+#[test]
+fn breakpoints_survive_rerun_with_their_ids_and_conditions() {
+    for (name, flags) in [
+        ("break_target_pie", &["-fPIE", "-pie"][..]),
+        ("break_target_no_pie", &["-no-pie"][..]),
+    ] {
+        let target = build_example(name, "break_target.c", flags);
+        let mut session = Session::spawn(&target, &[]);
+        session.send(&["run", "syms add"]);
+        let symbols = session.sync();
+        let entry = symbols
+            .lines()
+            .find(|line| line.ends_with(" add"))
+            .and_then(|line| line.split_whitespace().next())
+            .unwrap_or_else(|| panic!("add is missing\n{symbols}"));
+        session.send(&[
+            "break main",
+            "break add",
+            "break break_target.c:15 if i == 2",
+            &format!("break *{entry}"),
+            "delete 1",
+        ]);
+
+        // 1つの実行の一覧と、終了するまでに停止した回数を確かめる。
+        let mut listings = Vec::new();
+        for restart in [&["continue"; 8][..], &["kill"], &["continue"; 8]] {
+            let start = session.sync().len();
+            session.send(&["info breakpoints"]);
+            let listing = session.sync()[start..].to_string();
+            let mut lines: Vec<_> = listing
+                .lines()
+                .filter(|line| line.contains(" <") || line.contains(" if "))
+                .map(str::to_string)
+                .collect();
+            lines.sort();
+            listings.push(lines);
+
+            let start = session.sync().len();
+            session.send(restart);
+            let ran = session.sync()[start..].to_string();
+            if restart.len() > 1 {
+                // add の先頭と本体で3回ずつ、15行目は i == 2 の1回だけ。
+                assert_count(&ran, "ブレークポイントで停止:", 7);
+                assert_contains(&ran, "プロセスは終了しました (code=0)");
+            }
+            session.send(&["run"]);
+        }
+        let expected = &listings[0];
+        assert_eq!(expected.len(), 4, "{expected:?}");
+        assert!(expected.contains(&"    if i == 2".to_string()));
+        for listing in &listings {
+            assert_eq!(listing, expected);
+        }
+
+        // 終了後に削除したものは、次の実行では停止しない。
+        session.send(&["kill", "delete 2", "delete 4", "run"]);
+        let start = session.sync().len();
+        session.send(&["continue", "continue", "quit"]);
+        let out = session.finish();
+        assert_count(&out[start..], "ブレークポイントで停止:", 1);
+        assert_contains(&out[start..], "プロセスは終了しました (code=0)");
+        assert_not_contains(&out, "エラー:");
+        assert_not_contains(&out, "警告:");
+    }
+}
+
+/// TC-BP-14: 起動直後にはまだ読み込まれていない共有ライブラリ内の
+/// ブレークポイントは、警告を表示して取り除き、残りは引き継ぐ。
+#[test]
+fn rerun_drops_unmapped_library_breakpoint_with_a_warning() {
+    let target = build_example("break_target_pie", "break_target.c", &["-fPIE", "-pie"]);
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["break main", "run", "continue", "print *($rbp+8)"]);
+    let out = session.sync();
+    // main の戻り先は libc の中にある。
+    let library = out
+        .lines()
+        .find_map(|line| line.strip_prefix("*($rbp+8) = "))
+        .and_then(|value| value.split_whitespace().next())
+        .unwrap_or_else(|| panic!("return address is missing\n{out}"));
+    session.send(&[&format!("break *{library}"), "delete 1", "break add"]);
+    session.send(&["continue"; 5]);
+    let first = session.sync();
+    assert_count(&first[out.len()..], "ブレークポイントで停止:", 4);
+    assert_contains(&first, "プロセスは終了しました (code=0)");
+
+    session.send(&["run", "info breakpoints"]);
+    session.send(&["continue"; 4]);
+    session.send(&["quit"]);
+    let all = session.finish();
+    assert_count(&all, "警告: ブレークポイント 2 (", 1);
+    let rerun = &all[first.len()..];
+    assert_not_contains(rerun, "\n2: ");
+    assert_contains(rerun, "3: 0x");
+    assert_count(rerun, "ブレークポイントで停止:", 3);
+    assert_contains(rerun, "プロセスは終了しました (code=0)");
+    assert_not_contains(&all, "エラー:");
+}

@@ -80,7 +80,7 @@ pub struct Debugger {
     skip_target: Option<u64>,
     /// ハードウェアウォッチポイント (`watch` コマンド)。x86-64 のデバッグ
     /// レジスタ DR0-DR3 に対応するため最大4つ。`None` は未使用スロット。
-    /// プロセスの再起動 (`run`) では引き継がない(`break *addr` と同様)。
+    /// プロセスの再起動 (`run`) では引き継がない。
     watchpoints: [Option<Watchpoint>; 4],
     /// ウォッチポイントID -> DRスロット番号 (0-3)。`bp_ids`/`next_bp_id` と
     /// 番号を共有する(GDBと同様、ブレークポイントとウォッチポイントを

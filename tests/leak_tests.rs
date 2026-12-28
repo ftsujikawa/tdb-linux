@@ -400,3 +400,35 @@ fn deleting_breakpoint_while_stopped_at_free_does_not_count_it_twice() {
         assert_contains(&out, "leak_target.c:23)");
     }
 }
+
+/// TC-LEAK-15: `malloc` のブレークポイントを引き継いで再実行しても停止し、
+/// 確保は最初から記録し直される。追跡用のものは一覧に現れない。
+#[test]
+fn rerun_keeps_user_breakpoint_on_malloc_and_restarts_tracking() {
+    let target = static_leak_target();
+    let malloc = function_address(&target, "malloc");
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["leak on", "break main", "run", "continue"]);
+    session.send(&[&format!("break *{malloc}"), "delete 1"]);
+    session.send(&["continue"; 12]);
+    let first = session.sync();
+    assert_count(&first, "プロセスは終了しました (code=0)", 1);
+
+    session.send(&["run", "info breakpoints"]);
+    let listed = session.sync();
+    let listing = &listed[first.len()..];
+    assert_breakpoint_2_is_active(listing);
+    assert_count(listing, ": 0x", 1);
+
+    // 静的リンクでは、main より前の初期化でも何度も停止する。
+    session.send(&["continue"; 60]);
+    session.send(&["leaks", "quit"]);
+    let all = session.finish();
+    let rerun = &all[listed.len()..];
+    assert_contains(rerun, "ブレークポイントで停止:");
+    assert_contains(rerun, "プロセスは終了しました (code=0)");
+    assert_count(rerun, "200 バイト  確保元: malloc (", 1);
+    assert_count(rerun, "160 バイト  確保元: calloc (", 1);
+    assert_not_contains(rerun, "leak_target.c:22)");
+    assert_not_contains(rerun, "追跡外のポインタへの free");
+}

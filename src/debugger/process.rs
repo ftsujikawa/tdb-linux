@@ -380,9 +380,8 @@ impl Debugger {
         if self.is_running() {
             bail!("{}", t!("dbg.already_running"));
         }
-        self.breakpoints.clear();
+        // ブレークポイントは、起動後に `reinstall_breakpoints` で設置し直す。
         self.removed_breakpoints.clear();
-        self.bp_ids.clear();
         self.exited = false;
         self.leak.reset_for_run();
         self.watchpoints = [None, None, None, None];
@@ -447,6 +446,7 @@ impl Debugger {
             }
         }
 
+        let previous_bias = self.load_bias;
         if self.elf.is_pie {
             self.load_bias = match self.detect_load_bias() {
                 Ok(bias) => bias,
@@ -459,6 +459,7 @@ impl Debugger {
             self.load_bias = 0;
         }
 
+        self.reinstall_breakpoints(previous_bias)?;
         let pending: Vec<_> = self.pending_breaks.drain(..).collect();
         for (spec, condition) in pending {
             if let Err(e) = self.break_at_spec_with_condition(&spec, condition.as_deref()) {
@@ -504,7 +505,7 @@ impl Debugger {
     }
 
     pub(super) fn runtime_addr(&self, link_addr: u64) -> u64 {
-        link_addr + self.load_bias
+        link_addr.wrapping_add(self.load_bias)
     }
 
     pub fn kill(&mut self) -> Result<()> {
