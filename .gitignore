@@ -7,5 +7,6 @@
 /examples/fork_target
 /examples/leak_target
 /examples/break_target
+/examples/orphan_target
 /examples/.*.tmp.*
 /examples/.*.build.lock

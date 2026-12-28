@@ -403,11 +403,15 @@ impl Debugger {
                 // fork(2)/vfork(2) による子プロセスも自動的に ptrace
                 // アタッチさせ、`wait_and_report` の
                 // `waitpid(None, __WALL)` で検出できるようにする。
+                // EXITKILL は、tdb が SIGKILL 等で `kill` を経ずに終了しても
+                // デバッグ対象を取り残さないためのもの。ptrace オプションは
+                // 自動アタッチされたスレッド/子プロセスにも引き継がれる。
                 ptrace::setoptions(
                     child,
                     Options::PTRACE_O_TRACECLONE
                         | Options::PTRACE_O_TRACEFORK
-                        | Options::PTRACE_O_TRACEVFORK,
+                        | Options::PTRACE_O_TRACEVFORK
+                        | Options::PTRACE_O_EXITKILL,
                 )
                 .context("failed to set ptrace options")?;
                 // `register_thread` は使わない: メインスレッドの初回停止は

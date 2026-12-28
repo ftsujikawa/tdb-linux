@@ -366,6 +366,9 @@ right = 2
     いない極めて早いタイミングでロック対象を切り替えるなど、タイミングが
     重なると稀に対象スレッドの再開が `SIGSEGV` になることがある
     (実装・テストで確認した発生頻度は概ね1%未満)。
+  - `PTRACE_O_EXITKILL` も設定しているため、tdb が `SIGKILL` 等で強制終了
+    されても、デバッグ対象(追跡中の子プロセスを含む)は取り残されず、
+    カーネルによって終了させられる。
   - `fork(2)`/`vfork(2)` で作られた子プロセスも自動的に追跡する
     (`PTRACE_O_TRACEFORK`/`PTRACE_O_TRACEVFORK`。イベント検出は
     `PTRACE_EVENT_CLONE` と同じ仕組みで、`PTRACE_EVENT_FORK`/

@@ -3,6 +3,10 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
+use std::thread;
+use std::time::{Duration, Instant};
 use support::*;
 
 /// TC-EXEC-01 / TC-EXEC-02: `run` でプロセスが起動し、`continue` で
@@ -170,6 +174,44 @@ fn sigint_is_forwarded_to_debuggee_and_reported() {
 
     assert_contains(&out, "シグナル SIGINT を受信して停止しました");
     assert_contains(&out, "プロセスを終了しました");
+}
+
+/// TC-EXEC-11 (異常系): tdb が SIGKILL で強制終了されても、デバッグ対象と
+/// `fork(2)` 由来の子プロセスは取り残されずに終了する。
+#[test]
+fn debuggee_and_forked_child_die_when_tdb_is_killed() {
+    let target = build_example("orphan_target", "orphan_target.c", &[]);
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["run", "continue"]);
+    let out = session.wait_for(" ready", Duration::from_secs(10));
+    let pids = ["parent=", "child="].map(|key| {
+        let rest = out.split(key).nth(1).expect("pid should be printed");
+        let digits = rest.split_whitespace().next().unwrap();
+        digits.parse::<i32>().unwrap()
+    });
+    assert!(pids.iter().all(|&pid| process_is_alive(pid)), "{out}");
+
+    kill(Pid::from_raw(session.pid()), Signal::SIGKILL).unwrap();
+    session.finish();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pids.iter().any(|&pid| process_is_alive(pid)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let survivors: Vec<i32> = pids.into_iter().filter(|&p| process_is_alive(p)).collect();
+    // 失敗時にもテスト自身がプロセスを残さないようにする。
+    for &pid in &survivors {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+    assert!(survivors.is_empty(), "orphaned processes: {survivors:?}");
+}
+
+/// ゾンビ(終了済みで回収待ち)は生存とみなさない。
+fn process_is_alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat.rsplit(") ").next()?.chars().next())
+        .is_some_and(|state| !matches!(state, 'Z' | 'X'))
 }
 
 /// TC-EXEC-10 (異常系): 未起動状態での `continue` はクラッシュせず
