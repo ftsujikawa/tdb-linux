@@ -203,6 +203,37 @@ impl Debugger {
         }
     }
 
+    /// `addr` にユーザーが設置した有効なブレークポイントがあり、条件が
+    /// 成立しているかどうか。
+    fn user_breakpoint_matches(&self, addr: u64) -> Result<bool> {
+        Ok(self.breakpoints.get(&addr).is_some_and(|bp| bp.enabled)
+            && self.bp_ids.values().any(|&a| a == addr)
+            && self.breakpoint_condition_matches(addr)?)
+    }
+
+    /// `step`/`next` 用の `classify_wait`。シングルステップで `rip` が
+    /// ブレークポイントのアドレスに達した時点では `int3` はまだ実行されて
+    /// おらず、次の `single_step_raw` が一時的に外して踏み越えてしまうため、
+    /// ここで停止として扱う。`from` は実行前の `rip`。`rep` 命令のように
+    /// 同じアドレスに留まる間は、同じブレークポイントを報告し直さない。
+    fn classify_line_step(&mut self, status: WaitStatus, from: u64) -> Result<StepStop> {
+        match self.classify_wait(status)? {
+            StepStop::Other(rip) if rip != from && self.user_breakpoint_matches(rip)? => {
+                Ok(StepStop::Breakpoint(rip))
+            }
+            stop => Ok(stop),
+        }
+    }
+
+    fn report_breakpoint(&self, addr: u64) {
+        let sym = self.symbol_at(addr);
+        println!(
+            "{}",
+            t!("dbg.bp_hit", addr = format!("{:#x}", addr), sym = sym)
+        );
+        self.show_stop_location(addr);
+    }
+
     /// ソース行単位でステップイン実行する。DWARF 行情報を使い、行番号が
     /// 変わる(かつ is_stmt な)アドレスまで機械語命令を1つずつ実行する。
     /// `call` 命令も1命令として実行されるだけなので、呼び出し先に自然に
@@ -218,16 +249,12 @@ impl Debugger {
         };
 
         loop {
+            let from = registers::get_regs(pid)?.rip;
             let status = self.single_step_raw()?;
-            match self.classify_wait(status)? {
+            match self.classify_line_step(status, from)? {
                 StepStop::Exited | StepStop::Signaled | StepStop::Unexpected => return Ok(()),
                 StepStop::Breakpoint(addr) => {
-                    let sym = self.symbol_at(addr);
-                    println!(
-                        "{}",
-                        t!("dbg.bp_hit", addr = format!("{:#x}", addr), sym = sym)
-                    );
-                    self.show_stop_location(addr);
+                    self.report_breakpoint(addr);
                     return Ok(());
                 }
                 StepStop::Watchpoint(msg) => {
@@ -252,6 +279,11 @@ impl Debugger {
                         None => {
                             self.finish_undebugged_frame()?;
                             if self.exited {
+                                return Ok(());
+                            }
+                            let rip = registers::get_regs(pid)?.rip;
+                            if self.user_breakpoint_matches(rip)? {
+                                self.report_breakpoint(rip);
                                 return Ok(());
                             }
                         }
@@ -287,7 +319,7 @@ impl Debugger {
                 None => (self.single_step_raw()?, None),
             };
 
-            let stop = self.classify_wait(status)?;
+            let stop = self.classify_line_step(status, regs.rip)?;
             // 一時ブレークポイントの削除は rip 補正 (classify_wait) の後で行う。
             // 先に消してしまうと、それが原因の SIGTRAP かどうか判定できず
             // rip がブレークポイント直後の1バイトずれた位置のままになる。
@@ -303,12 +335,7 @@ impl Debugger {
             match stop {
                 StepStop::Exited | StepStop::Signaled | StepStop::Unexpected => return Ok(()),
                 StepStop::Breakpoint(addr) => {
-                    let sym = self.symbol_at(addr);
-                    println!(
-                        "{}",
-                        t!("dbg.bp_hit", addr = format!("{:#x}", addr), sym = sym)
-                    );
-                    self.show_stop_location(addr);
+                    self.report_breakpoint(addr);
                     return Ok(());
                 }
                 StepStop::Watchpoint(msg) => {
@@ -337,6 +364,11 @@ impl Debugger {
                         None => {
                             self.finish_undebugged_frame()?;
                             if self.exited {
+                                return Ok(());
+                            }
+                            let rip = registers::get_regs(pid)?.rip;
+                            if self.user_breakpoint_matches(rip)? {
+                                self.report_breakpoint(rip);
                                 return Ok(());
                             }
                         }

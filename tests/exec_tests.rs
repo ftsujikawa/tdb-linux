@@ -733,3 +733,139 @@ fn false_condition_preserves_watchpoint_stop_while_stepping_over_breakpoint() {
     assert_eq!(out.matches("Stopped at breakpoint:").count(), 1, "{out}");
     assert_not_contains(&out, "Error:");
 }
+
+fn step_target() -> std::path::PathBuf {
+    build_example("step_target", "step_target.c", &[])
+}
+
+/// `step_target.c` で `marker` を含む行の番号を返す。
+fn step_target_line(marker: &str) -> usize {
+    include_str!("../examples/step_target.c")
+        .lines()
+        .position(|line| line.contains(marker))
+        .unwrap_or_else(|| panic!("missing marker {marker:?}"))
+        + 1
+}
+
+/// TC-EXEC-12: `step` で進んだ先の行にブレークポイントがあっても、その行で
+/// 1回だけ停止し、そこから正しく実行を再開できる。
+#[test]
+fn step_onto_line_with_breakpoint_stops_once_and_resumes() {
+    let line = step_target_line("int first = twice(1);");
+    let out = run_script(
+        &step_target(),
+        &[],
+        &[
+            "break main",
+            &format!("break step_target.c:{line}"),
+            "run",
+            "continue",
+            "step",
+            "print first",
+            "continue",
+            "quit",
+        ],
+    );
+    // `main` と `step` で進んだ先の行の2回。`continue` で同じブレーク
+    // ポイントが再び報告されることはない。
+    assert_count(&out, "ブレークポイントで停止:", 2);
+    let after_step = out.split("ブレークポイントで停止:").nth(2).unwrap();
+    assert_contains(after_step, &format!("step_target.c:{line}"));
+    assert_contains(&out, "first = ");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
+
+/// TC-EXEC-13: デバッグ情報の無い関数 (`qsort`) を `step` で通過する途中に
+/// コールバック内のブレークポイントへ到達したら、そこで停止する。
+#[test]
+fn step_through_library_stops_at_breakpoint_in_callback() {
+    let call = step_target_line("/* calls back */");
+    let callback = step_target_line("/* callback body */");
+    let out = run_script(
+        &step_target(),
+        &[],
+        &[
+            &format!("break step_target.c:{call}"),
+            "break compare",
+            "run",
+            "continue",
+            "step",
+            "backtrace",
+            "continue",
+            "quit",
+        ],
+    );
+    assert_count(&out, "ブレークポイントで停止:", 2);
+    assert_contains(&out, &format!("step_target.c:{callback}"));
+    assert_contains(&out, "in compare+0x");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    assert_not_contains(&out, "SIGSEGV");
+}
+
+/// 行の途中の命令に置いたブレークポイントで `command` が停止することを
+/// 確認する。
+fn assert_stops_at_mid_line_breakpoint(command: &str) {
+    let mut session = Session::spawn(&step_target(), &[]);
+    session.send(&["break twice", "run", "continue", "stepi", "stepi"]);
+    let start = session.sync().len();
+    session.send(&["print/x $rip"]);
+    let printed = session.sync()[start..].to_string();
+    let address = printed
+        .lines()
+        .find_map(|l| l.strip_prefix("$rip = "))
+        .unwrap_or_else(|| panic!("missing $rip\n{printed}"))
+        .trim()
+        .to_string();
+
+    // 2回目の呼び出しの先頭で止め、そこから行の途中のアドレスへ進める。
+    session.send(&[&format!("break *{address}"), "continue"]);
+    let start = session.sync().len();
+    session.send(&[command, "print/x $rip", "quit"]);
+    let out = session.finish()[start..].to_string();
+    assert_contains(&out, "ブレークポイントで停止:");
+    assert_contains(&out, &format!("$rip = {address}"));
+}
+
+/// TC-EXEC-14: `step` は、同じ行の途中にあるブレークポイントで停止する。
+#[test]
+fn step_stops_at_breakpoint_in_middle_of_line() {
+    assert_stops_at_mid_line_breakpoint("step");
+}
+
+/// TC-EXEC-14: `next` は、同じ行の途中にあるブレークポイントで停止する。
+#[test]
+fn next_stops_at_breakpoint_in_middle_of_line() {
+    assert_stops_at_mid_line_breakpoint("next");
+}
+
+/// TC-EXEC-14 の比較対象: `continue` では同じブレークポイントで停止する。
+#[test]
+fn continue_stops_at_breakpoint_in_middle_of_line() {
+    assert_stops_at_mid_line_breakpoint("continue");
+}
+
+/// TC-EXEC-15: 条件が成立しない条件付きブレークポイントでは、`step`/`next`
+/// の途中でも停止しない。
+#[test]
+fn line_steps_skip_mid_line_breakpoint_with_false_condition() {
+    for command in ["step", "next"] {
+        let mut session = Session::spawn(&step_target(), &[]);
+        session.send(&["break twice", "run", "continue", "stepi", "stepi"]);
+        let start = session.sync().len();
+        session.send(&["print/x $rip"]);
+        let printed = session.sync()[start..].to_string();
+        let address = printed
+            .lines()
+            .find_map(|l| l.strip_prefix("$rip = "))
+            .unwrap_or_else(|| panic!("missing $rip\n{printed}"))
+            .trim()
+            .to_string();
+        session.send(&[&format!("break *{address} if v == 100"), "continue"]);
+        let start = session.sync().len();
+        session.send(&[command, "quit"]);
+        let out = session.finish()[start..].to_string();
+        assert_not_contains(&out, "ブレークポイントで停止:");
+        assert_not_contains(&out, "エラー:");
+        assert_contains(&out, "step_target.c:");
+    }
+}
