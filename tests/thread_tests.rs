@@ -8,6 +8,8 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use std::thread;
+use std::time::{Duration, Instant};
 use support::*;
 
 /// TC-THR-01 / TC-THR-02: `info threads` はメインスレッド+ワーカー
@@ -279,4 +281,101 @@ fn unknown_thread_commands_preserve_focus_and_allow_locking_by_tid() {
     assert_contains(&out, "Thread lock released");
     assert_contains(&out, "Process exited (code=0)");
     assert_count(&out, "Error:", 3);
+}
+
+/// ワーカー2つがどちらも `tick` のブレークポイントで停止し、片方だけが
+/// 報告済み(フォーカス中)の状態にする。もう片方は `int3` 実行直後の、
+/// tdb がまだ報告していない停止のまま残る。フォーカス中のスレッド番号と、
+/// もう片方のスレッド番号を返す。
+fn stop_both_workers_in_tick() -> (Session, String, String) {
+    let target = build_example("lock_target", "lock_target.c", &["-pthread"]);
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["break tick", "run", "continue"]);
+    session.sync();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let before = session.sync().len();
+        session.send(&["info threads"]);
+        let listing = session.sync()[before..].to_string();
+        let in_tick: Vec<&str> = listing.lines().filter(|l| l.contains(" in tick")).collect();
+        if in_tick.len() == 2 {
+            let focused = focused_thread_id(&listing);
+            let held = known_thread_ids(&in_tick.join("\n"))
+                .into_iter()
+                .find(|id| *id != focused)
+                .expect("the other worker should be listed");
+            return (session, focused, held);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both workers should stop in tick\n{listing}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `print id` の結果(停止するたびに1つ)を出力順に取り出す。
+fn printed_ids(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter_map(|l| l.strip_prefix("id = "))
+        .collect()
+}
+
+/// TC-THR-09: `lock` 中はロック対象だけが進み、`unlock` すると、`int3`
+/// 実行直後で保留されていたスレッドも命令境界を保ったまま再開して、
+/// 最後まで正しく実行される。
+#[test]
+fn unlock_resumes_thread_held_right_after_breakpoint() {
+    let (mut session, focused, held) = stop_both_workers_in_tick();
+    let start = session.sync().len();
+    session.send(&[
+        "print id",
+        &format!("lock {focused}"),
+        "continue",
+        "print id",
+        "continue",
+        "print id",
+        "info threads",
+    ]);
+    let locked = session.sync()[start..].to_string();
+    // ロック対象の3回の呼び出しだけが続けて報告される。
+    let ids = printed_ids(&locked);
+    assert_eq!(ids.len(), 3, "{locked}");
+    assert!(ids.iter().all(|id| *id == ids[0]), "{locked}");
+    let held_line = locked
+        .lines()
+        .find(|l| l.trim_start().starts_with(&format!("{held}:")))
+        .unwrap_or_else(|| panic!("held thread is missing\n{locked}"));
+    assert_contains(held_line, " in tick");
+
+    // 解除後にどのスレッドが何回報告されるかは、動作中のスレッドが
+    // 一時的に外されたブレークポイントを通り抜けることがあるため一定しない。
+    // 終了コード 0 は、両スレッドが全ての呼び出しを正しく実行した証拠になる。
+    let start = session.sync().len();
+    session.send(&["unlock"]);
+    session.send(&["continue"; 10]);
+    session.send(&["quit"]);
+    let released = session.finish()[start..].to_string();
+    assert_contains(&released, "スレッドロックを解除しました");
+    assert_contains(&released, "プロセスは終了しました (code=0)");
+    assert_not_contains(&released, "SIGSEGV");
+}
+
+/// TC-THR-10: ロック対象のスレッドが終了するとロックは自動的に解除され、
+/// 保留されていたスレッドが再開する。
+#[test]
+fn lock_is_released_when_locked_thread_exits() {
+    let (mut session, focused, _) = stop_both_workers_in_tick();
+    let start = session.sync().len();
+    session.send(&[&format!("lock {focused}")]);
+    // `unlock` は送らない。自動解除されなければ、もう片方のスレッドが
+    // 保留されたままになり、プロセスは終了コード 0 で終了できない。
+    session.send(&["continue"; 10]);
+    session.send(&["quit"]);
+    let out = session.finish()[start..].to_string();
+    assert_contains(&out, "をロックしました");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    assert_not_contains(&out, "SIGSEGV");
 }

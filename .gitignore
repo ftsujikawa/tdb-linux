@@ -8,5 +8,6 @@
 /examples/leak_target
 /examples/break_target
 /examples/orphan_target
+/examples/lock_target
 /examples/.*.tmp.*
 /examples/.*.build.lock

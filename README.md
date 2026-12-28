@@ -350,7 +350,7 @@ right = 2
   - `lock <n>`/`unlock`(GDB の `set scheduler-locking on/off` 相当)は、
     ロック対象以外のスレッドを実際には `PTRACE_CONT` しない(=停止させた
     ままにする)ことで実現している。`lock` 実行時にバックグラウンドで
-    実行中の他スレッドには `SIGSTOP` を送って止め、以後 `wait_and_report`
+    実行中の他スレッドには `SIGSTOP` をスレッド宛て(`tkill(2)`)に送って止め、以後 `wait_and_report`
     は「ロック対象でないスレッドの `Stopped` イベント」を検出しても
     報告・再開せず読み飛ばす。`unlock`、またはロック対象のスレッドが
     終了した場合(自動解除)は、保留中の他スレッドを再開する。この際、

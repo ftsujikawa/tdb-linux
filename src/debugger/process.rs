@@ -236,7 +236,12 @@ impl Debugger {
         self.current_tid = Some(tid);
         for &other in &self.threads {
             if other != tid && Self::is_thread_running(other) {
-                let _ = nix::sys::signal::kill(other, Signal::SIGSTOP);
+                // `kill(2)` はプロセス宛てなので、ロック対象のスレッド自身が
+                // シグナルを受け取ることがある。スレッド宛てに送る。
+                // 追跡中のスレッドは tdb が回収するまで tid が再利用されない。
+                unsafe {
+                    libc::syscall(libc::SYS_tkill, other.as_raw(), libc::SIGSTOP);
+                }
             }
         }
         println!(
