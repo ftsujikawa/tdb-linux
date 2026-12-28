@@ -540,3 +540,137 @@ fn watchpoint_applies_to_threads_and_processes_created_later() {
     session.send(&["quit"]);
     session.finish();
 }
+
+/// `watch_running_target.c` を起動し、`marker` の行で停止する。
+fn stop_in_running_target(args: &[&str], marker: &str) -> Session {
+    let target = build_example(
+        "watch_running_target",
+        "watch_running_target.c",
+        &["-pthread"],
+    );
+    let mut session = Session::spawn(&target, args);
+    session.send(&[&running_target_breakpoint(marker), "run", "continue"]);
+    assert_contains(&session.sync(), "ブレークポイントで停止:");
+    session
+}
+
+fn running_target_breakpoint(marker: &str) -> String {
+    let line = include_str!("../examples/watch_running_target.c")
+        .lines()
+        .position(|line| line.contains(marker))
+        .expect("marker line should exist")
+        + 1;
+    format!("break watch_running_target.c:{line}")
+}
+
+/// TC-WP-21: 既に動いているスレッドにも `watch` が反映される。設定のために
+/// 一瞬止めたことは、停止として報告されない。
+#[test]
+fn watchpoint_applies_to_threads_that_are_already_running() {
+    let mut session = stop_in_running_target(&[], "/* writers are running */");
+    session.send(&["watch shared"]);
+    for (old, new) in [(0, 1), (1, 2), (2, 3)] {
+        let out = output_of(&mut session, &["continue"]);
+        assert_count(&out, "がトリガーされました: shared", 1);
+        assert_contains(&out, &format!("旧値 = {old:#x}\n  新値 = {new:#x}\n"));
+    }
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    assert_not_contains(&session.finish(), "SIGSTOP");
+}
+
+/// TC-WP-22: `delete` は動作中のスレッドにも反映され、枠を別の変数に
+/// 使い回しても、以前の変数への書き込みでは停止しない。
+#[test]
+fn deleting_a_watchpoint_applies_to_running_threads() {
+    let mut session = stop_in_running_target(&[], "/* writers are running */");
+    let out = output_of(
+        &mut session,
+        &["watch shared", "delete 2", "watch turn", "continue"],
+    );
+    // 停止中の `turn = 1` の後、3つのスレッドが順に書き換える。
+    assert_contains(&out, "がトリガーされました: turn");
+    for _ in 0..3 {
+        let out = output_of(&mut session, &["continue"]);
+        assert_count(&out, "がトリガーされました: turn", 1);
+    }
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    let out = session.finish();
+    assert_not_contains(&out, "がトリガーされました: shared");
+    assert_not_contains(&out, "停止 (SIGTRAP)");
+    assert_not_contains(&out, "SIGSTOP");
+}
+
+/// TC-WP-23: 他のスレッドがブレークポイントに達しているときや、達する
+/// 瞬間に `watch`/`delete` しても、その停止を失わず、余計な停止も増えない。
+#[test]
+fn pausing_threads_keeps_their_breakpoint_stops() {
+    let mut session = stop_in_running_target(&[], "/* writers are running */");
+    session.send(&[&running_target_breakpoint("/* tick body */")]);
+    for id in 3..23 {
+        session.send(&["watch shared", &format!("delete {id}")]);
+    }
+    session.send(&["watch shared"]);
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "ブレークポイントで停止:");
+    assert_contains(&out, "tick");
+    // 全スレッドの停止を消化しながら、書き込みを3回とも捕捉する。
+    session.send(&["delete 2"]);
+    let out = output_of(&mut session, &["continue"; 4]);
+    assert_count(&out, "がトリガーされました: shared", 3);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    let out = session.finish();
+    assert_not_contains(&out, "SIGSTOP");
+    assert_not_contains(&out, "エラー:");
+}
+
+/// TC-WP-24: `lock` 中に設定しても、停止させているスレッドは動き出さず、
+/// `unlock` した後の書き込みで停止する。
+#[test]
+fn watchpoint_set_while_locked_applies_after_unlock() {
+    let mut session = stop_in_running_target(&[], "/* writers are running */");
+    let out = output_of(
+        &mut session,
+        &["lock 1", "watch shared", "next", "next", "info threads"],
+    );
+    assert_not_contains(&out, "がトリガーされました");
+    let out = output_of(&mut session, &["unlock", "continue"]);
+    assert_count(&out, "がトリガーされました: shared", 1);
+    let out = output_of(&mut session, &["continue"; 3]);
+    assert_count(&out, "がトリガーされました: shared", 2);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    assert_not_contains(&session.finish(), "SIGSTOP");
+}
+
+/// TC-WP-25: メインスレッドが先に `pthread_exit` していても、`watch` は
+/// 待ち続けずに設定でき、残りのスレッドの書き込みで停止する。
+#[test]
+fn watch_does_not_wait_for_an_exited_main_thread() {
+    let mut session = stop_in_running_target(&["leader"], "/* lone body */");
+    let out = output_of(&mut session, &["watch shared", "continue", "continue"]);
+    assert_count(&out, "がトリガーされました: shared", 2);
+    let out = output_of(&mut session, &["delete 2", "continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-WP-26: 8バイトの監視に使った枠を、整列の緩い小さな幅で使い直せる。
+#[test]
+fn slot_can_be_reused_with_a_narrower_unaligned_width() {
+    let mut session = stop_before_watched_writes();
+    let out = output_of(
+        &mut session,
+        &["watch quad", "delete 2", "watch *&quad+1 1", "continue"],
+    );
+    assert_contains(&out, "ウォッチポイント 3 を ");
+    assert_not_contains(&out, "エラー:");
+    assert_contains(&out, "ウォッチポイント 3 がトリガーされました");
+    session.send(&["quit"]);
+    session.finish();
+}

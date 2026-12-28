@@ -522,22 +522,8 @@ impl Debugger {
 
         let bytes = self.read_mem(addr, len as usize)?;
         let last_value = bytes_to_u64(&bytes);
-        // DR レジスタはスレッドごとの状態なので、既知の全スレッドに設置する
-        // (新しく作られるスレッドには、初回停止時に `install_watchpoints_in` が
-        // 同じ設定を行う)。
-        // `current_tid` は確実に ptrace 停止中なのでエラーを伝播するが、
-        // それ以外のスレッドはバックグラウンドで動いていて(ptrace 停止して
-        // いなくて)DR レジスタの読み書きができないことがあるため、
-        // ベストエフォートで無視する(そのスレッドが後で何らかの理由で
-        // 停止すれば、`register_thread`/`switch_thread` 等では設置しない
-        // ため、その間はそのスレッドでの発火を見逃す可能性がある)。
         let current = self.pid()?;
         self.install_watch_slot(current, slot, addr, len)?;
-        for tid in self.threads.iter().copied().collect::<Vec<_>>() {
-            if tid != current {
-                let _ = self.install_watch_slot(tid, slot, addr, len);
-            }
-        }
 
         if let Some(WatchScope { ret_addr, .. }) = scope {
             if !self.breakpoints.contains_key(&ret_addr) {
@@ -557,6 +543,9 @@ impl Debugger {
             last_value,
             scope,
         });
+        // DR レジスタはスレッドごとの状態なので、他の全スレッドにも設定する
+        // (新しく作られるスレッドには、初回停止時に設定する)。
+        self.sync_watchpoints_in_other_threads();
         println!(
             "{}",
             t!(
@@ -607,11 +596,10 @@ impl Debugger {
             .ok_or_else(|| anyhow!("{}", t!("dbg.watch_not_found", id = id)))?;
         let scope = self.watchpoints[slot].take().and_then(|wp| wp.scope);
         if !self.exited {
-            // 設置時と同様、バックグラウンドで動いている(ptrace 停止して
-            // いない)スレッドへの解除は失敗しうるためベストエフォートとする。
-            for tid in self.threads.iter().copied().collect::<Vec<_>>() {
+            if let Some(tid) = self.current_tid {
                 let _ = self.uninstall_watch_slot(tid, slot);
             }
+            self.sync_watchpoints_in_other_threads();
         }
         if let Some(WatchScope { ret_addr, .. }) = scope {
             if !self.is_breakpoint_needed(ret_addr) {
@@ -711,9 +699,10 @@ impl Debugger {
         addr: u64,
         len: u8,
     ) -> Result<()> {
+        // 前の設定の幅が残っていると、新しいアドレスが整列違反とみなされる。
+        self.uninstall_watch_slot(pid, slot)?;
         registers::write_dr(pid, slot, addr)?;
         let mut dr7 = registers::read_dr(pid, 7)?;
-        const RW_WRITE: u64 = 0b01;
         let field_shift = 16 + slot * 4;
         dr7 &= !(0b1111u64 << field_shift);
         dr7 |= (RW_WRITE | (Self::dr7_len_bits(len) << 2)) << field_shift;
@@ -722,16 +711,21 @@ impl Debugger {
         Ok(())
     }
 
-    /// DR7 の該当スロットのローカル有効化ビットを落として無効化する。
-    fn uninstall_watch_slot(&self, pid: Pid, slot: usize) -> Result<()> {
+    /// DR7 の該当スロットのローカル有効化ビットを落として無効化し、幅も
+    /// 整列の制約が無い1バイトに戻す(カーネルは、無効な枠のアドレスを
+    /// 書き込むときにも、残っている幅で整列を検査する)。
+    pub(super) fn uninstall_watch_slot(&self, pid: Pid, slot: usize) -> Result<()> {
         let mut dr7 = registers::read_dr(pid, 7)?;
         dr7 &= !(1 << (slot * 2));
+        let field_shift = 16 + slot * 4;
+        dr7 &= !(0b1111u64 << field_shift);
+        dr7 |= RW_WRITE << field_shift;
         registers::write_dr(pid, 7, dr7)?;
         registers::write_dr(pid, slot, 0)?;
         Ok(())
     }
 
-    /// 削除や再設定のときに動作中だったため、`tid` のデバッグレジスタに
+    /// 削除や再設定のときに停止が間に合わず、`tid` のデバッグレジスタに
     /// 古い設定が残っていて発火したのであれば、設定を直して `true` を返す
     /// (呼び出し元は報告せずに再開してよい)。有効なウォッチポイントの発火や
     /// シングルステップの完了も兼ねている場合は、設定だけを直す。
@@ -820,6 +814,9 @@ impl Debugger {
         })
     }
 }
+
+/// DR7 の R/W フィールドのうち、書き込みだけを監視する設定。
+const RW_WRITE: u64 = 0b01;
 
 /// `tid` が `int3` の実行による SIGTRAP で停止しているかどうか
 /// (シングルステップやウォッチポイントによるものと区別する)。

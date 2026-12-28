@@ -44,9 +44,8 @@ impl Debugger {
         if let Some(bp) = bp {
             bp.disable(pid)?;
         }
-        ptrace::step(pid, None)?;
         let mut watchpoint = None;
-        match waitpid(pid, None)? {
+        match self.resume_and_wait(pid, true)? {
             WaitStatus::Exited(tid, code) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
@@ -160,8 +159,7 @@ impl Debugger {
                 bp.disable(pid)?;
             }
         }
-        ptrace::step(pid, None)?;
-        let status = waitpid(pid, None)?;
+        let status = self.resume_and_wait(pid, true)?;
         if at_bp && !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
             if let Some(bp) = self.breakpoints.get_mut(&regs.rip) {
                 bp.enable(pid)?;
@@ -459,8 +457,7 @@ impl Debugger {
             rsp,
         };
         loop {
-            ptrace::cont(pid, None)?;
-            let status = waitpid(pid, None)?;
+            let status = self.resume_and_wait(pid, false)?;
             if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP)) {
                 return Ok(status);
             }
@@ -651,7 +648,13 @@ impl Debugger {
                     // スレッドなら、`resume_or_hold` が判断して停止させたまま
                     // にする)。確実に停止しているこの時点で、ウォッチ
                     // ポイントを反映する。
-                    self.install_watchpoints_in(tid);
+                    let _ = self.sync_watchpoints(tid);
+                    self.resume_or_hold(tid);
+                    continue;
+                }
+                if self.take_pause_stop(status) {
+                    // 停止が遅れて間に合わなかった設定を、ここで反映する。
+                    let _ = self.sync_watchpoints(tid);
                     self.resume_or_hold(tid);
                     continue;
                 }

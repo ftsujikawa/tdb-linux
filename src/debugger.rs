@@ -109,6 +109,9 @@ pub struct Debugger {
     /// 「このスレッドについて最初に受け取った `Stopped` イベントかどうか」
     /// で判定し、該当すれば無条件に `continue` して読み飛ばす。
     pending_initial_stop: HashSet<Pid>,
+    /// `with_thread_paused` が送った `SIGSTOP` をまだ受け取っていない
+    /// スレッド。後で届いた停止は、報告せずに読み飛ばす。
+    pending_pause_stop: HashSet<Pid>,
     /// `lock <n>` でロックされているスレッドの tid。`Some` の間、
     /// `continue`/`step` 系はこのスレッドのみを実行させ、他の既知の
     /// スレッド(新規に作られたものも含む)は明示的に停止させたままにする
@@ -210,6 +213,7 @@ impl Debugger {
             thread_ids: HashMap::new(),
             next_thread_id: 1,
             pending_initial_stop: HashSet::new(),
+            pending_pause_stop: HashSet::new(),
             locked_tid: None,
             processes: HashSet::new(),
         })

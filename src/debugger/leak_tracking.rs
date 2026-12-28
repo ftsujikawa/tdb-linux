@@ -4,9 +4,8 @@ use crate::leak;
 use crate::registers;
 use anyhow::{Context, Result};
 use goblin::elf::Elf;
-use nix::sys::ptrace;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitStatus};
+use nix::sys::wait::WaitStatus;
 use rust_i18n::t;
 use std::collections::HashMap;
 use std::fs;
@@ -162,8 +161,7 @@ impl Debugger {
             tmp.enable(pid)?;
             self.breakpoints.insert(entry, tmp);
         }
-        ptrace::cont(pid, None)?;
-        match waitpid(pid, None)? {
+        match self.resume_and_wait(pid, false)? {
             WaitStatus::Exited(tid, code) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));

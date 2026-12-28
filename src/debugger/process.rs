@@ -5,13 +5,14 @@ use nix::sys::personality::{self, Persona};
 use nix::sys::ptrace;
 use nix::sys::ptrace::Options;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::{execv, fork, ForkResult, Pid};
 use rust_i18n::t;
 use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 impl Debugger {
     /// 現在フォーカスしているスレッドの tid を返す(`current_tid`)。
@@ -104,7 +105,7 @@ impl Debugger {
     /// 新規スレッド `tid` を登録する(`PTRACE_O_TRACECLONE` による自動
     /// アタッチ検出時、`wait_and_report` から呼ぶ)。この時点ではまだ停止して
     /// いないことがあるため、ウォッチポイントの設定は、初回停止を確認して
-    /// から `install_watchpoints_in` で行う。
+    /// から `sync_watchpoints` で行う。
     pub(super) fn register_thread(&mut self, tid: Pid) {
         if self.threads.insert(tid) {
             let id = self.next_thread_id;
@@ -114,15 +115,107 @@ impl Debugger {
         }
     }
 
-    /// 停止中のスレッド `tid` に、現在のウォッチポイントをすべて設定する
-    /// (DR レジスタはスレッドごとの状態で、新しいスレッドには引き継がれない)。
-    /// 停止中にシグナル等で終了していることもあるため、失敗は無視する。
-    pub(super) fn install_watchpoints_in(&self, tid: Pid) {
+    /// 停止中のスレッド `tid` のデバッグレジスタを、現在のウォッチポイントに
+    /// 合わせる(DR レジスタはスレッドごとの状態で、新しいスレッドには
+    /// 引き継がれない)。使っていない枠は無効にする。
+    pub(super) fn sync_watchpoints(&self, tid: Pid) -> Result<()> {
         for (slot, wp) in self.watchpoints.iter().enumerate() {
-            if let Some(wp) = wp {
-                let _ = self.install_watch_slot(tid, slot, wp.addr, wp.len);
+            match wp {
+                Some(wp) => self.install_watch_slot(tid, slot, wp.addr, wp.len)?,
+                None => self.uninstall_watch_slot(tid, slot)?,
             }
         }
+        Ok(())
+    }
+
+    /// フォーカス中以外の全スレッドに、現在のウォッチポイントを反映する。
+    /// 動作中のスレッドは一瞬だけ止める。
+    pub(super) fn sync_watchpoints_in_other_threads(&mut self) {
+        for tid in self.threads.iter().copied().collect::<Vec<_>>() {
+            // 初回停止がまだのスレッドには、それを受け取ったときに反映する。
+            if Some(tid) != self.current_tid && !self.pending_initial_stop.contains(&tid) {
+                self.with_thread_paused(tid, |dbg| {
+                    let _ = dbg.sync_watchpoints(tid);
+                });
+            }
+        }
+    }
+
+    /// `tid` を ptrace 停止させた状態で `action` を行う。既に停止していれば
+    /// そのまま行い、動作中なら `SIGSTOP` で止めて、終わったら再開する。
+    ///
+    /// 止める前にブレークポイントなど別の理由で停止した場合、その停止は
+    /// 消費せず (`WNOWAIT`)、後で `wait_and_report` が通常どおり報告する。
+    /// 遅れて届く `SIGSTOP` は `pending_pause_stop` で読み飛ばす。終了した
+    /// スレッドや、時間内に止まらないスレッドでは `action` を行わない。
+    fn with_thread_paused(&mut self, tid: Pid, action: impl Fn(&Self)) {
+        const TIMEOUT: Duration = Duration::from_secs(1);
+        if registers::read_dr(tid, 7).is_ok() {
+            action(self);
+            return;
+        }
+        // 終了処理中のスレッド(他のスレッドを待っているメインスレッドなど)は
+        // 止まらない。
+        if !Self::is_thread_running(tid) {
+            return;
+        }
+        // スレッド宛てに送る。追跡中の tid は tdb が回収するまで再利用されない。
+        if unsafe { libc::syscall(libc::SYS_tkill, tid.as_raw(), libc::SIGSTOP) } != 0 {
+            return;
+        }
+        self.pending_pause_stop.insert(tid);
+        let peek = WaitPidFlag::WEXITED
+            | WaitPidFlag::WSTOPPED
+            | WaitPidFlag::WNOHANG
+            | WaitPidFlag::WNOWAIT
+            | WaitPidFlag::__WALL;
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            match waitid(Id::Pid(tid), peek) {
+                Ok(WaitStatus::StillAlive) => {
+                    if !Self::is_thread_running(tid) && registers::read_dr(tid, 7).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                Ok(WaitStatus::Stopped(_, Signal::SIGSTOP)) => {
+                    let _ = waitpid(tid, Some(WaitPidFlag::__WALL));
+                    self.pending_pause_stop.remove(&tid);
+                    action(self);
+                    self.resume_or_hold(tid);
+                    return;
+                }
+                Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return,
+                Ok(_) => {
+                    action(self);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `tid` を1命令だけ (`step`) または次の停止まで進めて待つ。
+    /// `with_thread_paused` の `SIGSTOP` が遅れて届いた場合は、読み飛ばして
+    /// やり直す(シグナルは命令を実行する前に届く)。
+    pub(super) fn resume_and_wait(&mut self, tid: Pid, step: bool) -> Result<WaitStatus> {
+        loop {
+            if step {
+                ptrace::step(tid, None)?;
+            } else {
+                ptrace::cont(tid, None)?;
+            }
+            let status = waitpid(tid, None)?;
+            if !self.take_pause_stop(status) {
+                return Ok(status);
+            }
+        }
+    }
+
+    /// `status` が、遅れて届いた `with_thread_paused` の `SIGSTOP` による
+    /// 停止なら、記録を消して `true` を返す。
+    pub(super) fn take_pause_stop(&mut self, status: WaitStatus) -> bool {
+        matches!(status, WaitStatus::Stopped(tid, Signal::SIGSTOP)
+            if self.pending_pause_stop.remove(&tid))
     }
 
     /// スレッド `tid` が終了した際の後始末。`current_tid` がそのスレッドを
@@ -134,6 +227,7 @@ impl Debugger {
         self.threads.remove(&tid);
         self.thread_ids.retain(|_, &mut t| t != tid);
         self.processes.remove(&tid);
+        self.pending_pause_stop.remove(&tid);
         if self.current_tid == Some(tid) {
             self.current_tid = self.threads.iter().next().copied();
         }
@@ -172,9 +266,7 @@ impl Debugger {
             if let Some(bp) = self.breakpoints.get_mut(&bp_addr) {
                 let _ = bp.disable(tid);
             }
-            if ptrace::step(tid, None).is_ok() {
-                let _ = waitpid(tid, None);
-            }
+            let _ = self.resume_and_wait(tid, true);
             if let Some(bp) = self.breakpoints.get_mut(&bp_addr) {
                 let _ = bp.enable(tid);
             }
@@ -395,6 +487,7 @@ impl Debugger {
         self.thread_ids.clear();
         self.next_thread_id = 1;
         self.pending_initial_stop.clear();
+        self.pending_pause_stop.clear();
         self.locked_tid = None;
         self.processes.clear();
 
@@ -572,6 +665,7 @@ impl Debugger {
         self.threads.clear();
         self.thread_ids.clear();
         self.pending_initial_stop.clear();
+        self.pending_pause_stop.clear();
         self.locked_tid = None;
         self.processes.clear();
     }
