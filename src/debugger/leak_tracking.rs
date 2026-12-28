@@ -297,7 +297,7 @@ impl Debugger {
         if self.leak.pending.contains_key(&addr) {
             self.on_alloc_return(addr)?;
             let is_awaited_stop =
-                self.bp_ids.values().any(|&a| a == addr) || self.skip_target == Some(addr);
+                self.bp_ids.values().any(|&a| a == addr) || self.is_skip_target_reached(addr)?;
             return Ok(!is_awaited_stop);
         }
         Ok(false)
@@ -407,7 +407,10 @@ impl Debugger {
             }
         }
 
-        if !self.bp_ids.values().any(|&a| a == addr) && !self.is_watch_scope_end(addr) {
+        if !self.bp_ids.values().any(|&a| a == addr)
+            && !self.is_watch_scope_end(addr)
+            && self.skip_target.map(|target| target.addr) != Some(addr)
+        {
             self.remove_breakpoint(addr)?;
         }
         Ok(())

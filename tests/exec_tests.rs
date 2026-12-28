@@ -1092,3 +1092,147 @@ fn failed_run_can_be_retried_without_kill() {
     session.finish();
     std::fs::remove_file(&target).unwrap();
 }
+
+/// `source` の `marker` がある行番号。
+fn marker_line(source: &str, marker: &str) -> usize {
+    source
+        .lines()
+        .position(|line| line.contains(marker))
+        .expect("marker line should exist")
+        + 1
+}
+
+/// `recursion_target.c` を起動し、`marker` の行で `condition` が成立した
+/// ところで停止する。使ったブレークポイントは削除しておく。
+fn stop_in_recursion(marker: &str, condition: &str) -> Session {
+    let target = build_example("recursion_target", "recursion_target.c", &[]);
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&[
+        &format!("break {} if {condition}", recursion_line(marker)),
+        "run",
+        "continue",
+        "delete 1",
+    ]);
+    assert_contains(&session.sync(), "ブレークポイントで停止:");
+    session
+}
+
+fn recursion_line(marker: &str) -> String {
+    let source = include_str!("../examples/recursion_target.c");
+    format!("recursion_target.c:{}", marker_line(source, marker))
+}
+
+/// コマンドを実行し、その間の出力だけを返す。
+fn output_of(session: &mut Session, commands: &[&str]) -> String {
+    let start = session.sync().len();
+    session.send(commands);
+    session.sync()[start..].to_string()
+}
+
+/// TC-EXEC-23: 再帰呼び出しを `next`/`nexti` でまたぐと、奥の呼び出しが
+/// 同じアドレスへ戻っても停止せず、元の呼び出しに戻って停止する。
+#[test]
+fn stepping_over_a_recursive_call_stops_in_the_same_frame() {
+    let mut session = stop_in_recursion("/* recursive call */", "n == 3");
+    let out = output_of(&mut session, &["next", "print n", "print result"]);
+    assert_contains(&out, &recursion_line("/* after recursive call */"));
+    assert_contains(&out, "\nn = 3\n");
+    assert_contains(&out, "\nresult = 3\n");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    session.finish();
+
+    let mut session = stop_in_recursion("/* recursive call */", "n == 3");
+    let mut returned = false;
+    for _ in 0..10 {
+        let out = output_of(&mut session, &["nexti", "print n", "print result"]);
+        assert_contains(&out, "\nn = 3\n");
+        returned = out.contains("\nresult = 3\n");
+        if returned {
+            break;
+        }
+    }
+    assert!(returned, "nexti never returned from the call");
+    session.send(&["quit"]);
+    assert_not_contains(&session.finish(), "エラー:");
+}
+
+/// TC-EXEC-24: 再帰の途中で `up` すると、奥の呼び出しから戻った時点では
+/// なく、直接の呼び出し元に戻って停止する。
+#[test]
+fn up_from_a_recursive_call_stops_in_its_direct_caller() {
+    let mut session = stop_in_recursion("/* countdown body */", "n == 2");
+    let out = output_of(&mut session, &["up", "print n", "up", "print total"]);
+    assert_contains(&out, "\nn = 3\n");
+    assert_contains(&out, &recursion_line("int total = countdown(3);"));
+    let out = output_of(&mut session, &["next", "print total"]);
+    assert_contains(&out, "\ntotal = 6\n");
+    session.send(&["quit"]);
+    assert_not_contains(&session.finish(), "エラー:");
+}
+
+/// TC-EXEC-25: ライブラリ関数のコールバックが、同じ場所から同じライブラリ
+/// 関数を呼び出していても、`step`/`next` は元の呼び出しに戻って停止する。
+#[test]
+fn stepping_over_a_reentrant_library_call_stops_in_the_same_frame() {
+    for command in ["step", "next"] {
+        let mut session = stop_in_recursion("/* library call */", "depth == 2");
+        let out = output_of(&mut session, &[command, "print depth"]);
+        assert_contains(&out, &recursion_line("/* after library call */"));
+        assert_contains(&out, "\ndepth = 2\n");
+        let out = output_of(&mut session, &["continue"]);
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+        session.send(&["quit"]);
+        session.finish();
+    }
+}
+
+/// TC-EXEC-26: `next` でまたいだ呼び出しの中にユーザーのブレークポイントが
+/// あれば停止し、条件が成立しなければ通り過ぎる。
+#[test]
+fn next_over_a_recursive_call_honors_breakpoint_conditions() {
+    let after = recursion_line("/* after recursive call */");
+    for (condition, stopped_n, hits) in [("", 0, 1), (" if n == 1", 1, 1), (" if n == 9", 3, 0)] {
+        let mut session = stop_in_recursion("/* recursive call */", "n == 3");
+        let install = format!("break {after}{condition}");
+        let out = output_of(&mut session, &[&install, "next", "print n"]);
+        assert_count(&out, "ブレークポイントで停止:", hits);
+        assert_contains(&out, &format!("\nn = {stopped_n}\n"));
+        assert_contains(&out, &after);
+        session.send(&["quit"]);
+        assert_not_contains(&session.finish(), "エラー:");
+    }
+}
+
+/// TC-EXEC-27: `nexti` で待っている間に別のスレッドが同じ戻り先を通っても、
+/// 停止もフォーカスの移動もしない。
+#[test]
+fn nexti_ignores_other_threads_returning_to_the_same_address() {
+    let source = include_str!("../examples/scope_target.c");
+    let target = build_example("scope_target", "scope_target.c", &["-pthread"]);
+    let mut session = Session::spawn(&target, &["threads"]);
+    let line = marker_line(source, "        visit(id);");
+    session.send(&[
+        &format!("break scope_target.c:{line} if id == 1"),
+        "run",
+        "continue",
+    ]);
+    let mut finished = false;
+    for _ in 0..10 {
+        let out = output_of(&mut session, &["nexti", "print id"]);
+        assert_contains(&out, "\nid = 1\n");
+        // もう片方のスレッドが戻り先を5回通るまで、この呼び出しは戻らない。
+        finished = out.contains("ブレークポイントで停止:");
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "nexti never returned from the call");
+    let out = output_of(&mut session, &["print id"]);
+    assert_contains(&out, "id = 1\n");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    session.finish();
+}

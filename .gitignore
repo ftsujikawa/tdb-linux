@@ -16,5 +16,6 @@
 /examples/wide_target
 /examples/watch_target
 /examples/scope_target
+/examples/recursion_target
 /examples/.*.tmp.*
 /examples/.*.build.lock

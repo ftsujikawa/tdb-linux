@@ -1,5 +1,5 @@
 use super::breakpoints::is_int3_trap;
-use super::Debugger;
+use super::{Debugger, ReturnTarget};
 use crate::breakpoint::Breakpoint;
 use crate::registers;
 use anyhow::{bail, Result};
@@ -108,7 +108,11 @@ impl Debugger {
                 tmp.enable(pid)?;
                 self.breakpoints.insert(ret_addr, tmp);
             }
-            let prev_target = self.skip_target.replace(ret_addr);
+            let prev_target = self.skip_target.replace(ReturnTarget {
+                tid: pid,
+                addr: ret_addr,
+                rsp: regs.rsp,
+            });
             let result = self.cont();
             self.skip_target = prev_target;
             if !had_bp && !self.exited {
@@ -118,6 +122,23 @@ impl Debugger {
         } else {
             self.stepi()
         }
+    }
+
+    /// フォーカス中のスレッドが `addr` で停止し、`nexti`/`up` が待っている
+    /// 呼び出しから戻ったところかどうか。
+    pub(super) fn is_skip_target_reached(&self, addr: u64) -> Result<bool> {
+        let Some(target) = self.skip_target else {
+            return Ok(false);
+        };
+        let pid = self.pid()?;
+        Ok(target.is_reached(pid, addr, registers::get_regs(pid)?.rsp))
+    }
+
+    /// `addr` が `nexti`/`up` の戻り先で、ユーザーのブレークポイントでは
+    /// ないかどうか。
+    fn is_internal_skip_target(&self, addr: u64) -> bool {
+        self.skip_target.is_some_and(|target| target.addr == addr)
+            && !self.bp_ids.values().any(|&a| a == addr)
     }
 
     /// 実際の機械語命令をちょうど1つだけ実行し、結果の wait 状態を返す。
@@ -313,7 +334,7 @@ impl Debugger {
             let (status, temp_bp) = match call_instruction_len(&code) {
                 Some(len) => {
                     let ret_addr = regs.rip + len as u64;
-                    match self.run_over_call(ret_addr)? {
+                    match self.run_over_call(ret_addr, regs.rsp)? {
                         Some((status, is_temp)) => (status, Some(ret_addr).filter(|_| is_temp)),
                         None => return Ok(()),
                     }
@@ -388,7 +409,8 @@ impl Debugger {
     /// ではなく今回新たに設置した)かどうかを返す。一時ブレークポイントの
     /// 削除は、呼び出し元が `rip` 補正を済ませた後に行うこと
     /// (先に削除すると、それが原因の SIGTRAP かどうか判定できなくなる)。
-    fn run_over_call(&mut self, ret_addr: u64) -> Result<Option<(WaitStatus, bool)>> {
+    /// `rsp` は `call` を実行する前の値。
+    fn run_over_call(&mut self, ret_addr: u64, rsp: u64) -> Result<Option<(WaitStatus, bool)>> {
         let pid = self.pid()?;
         let had_bp = self.breakpoints.contains_key(&ret_addr);
         if !had_bp {
@@ -403,16 +425,21 @@ impl Debugger {
         if self.exited {
             return Ok(None);
         }
-        let status = self.cont_past_scope_breakpoints(ret_addr)?;
+        let status = self.cont_until_return(ret_addr, rsp)?;
         Ok(Some((status, !had_bp)))
     }
 
-    /// フォーカス中のスレッドを再開し、次の停止まで待つ。ウォッチポイントの
-    /// 有効範囲を調べる内部用のブレークポイントに、再帰呼び出しなどで
-    /// 到達しただけなら、そのまま通り過ぎる。`target` は呼び出し元が
-    /// 待っているアドレスで、内部用のものと重なっていても停止する。
-    fn cont_past_scope_breakpoints(&mut self, target: u64) -> Result<WaitStatus> {
+    /// フォーカス中のスレッドを再開し、`ret_addr` の一時ブレークポイントか、
+    /// それ以外の理由で停止するまで待つ。`rsp` は戻ったときの値。再帰の奥で
+    /// 同じアドレスに達しただけの場合や、ウォッチポイントの有効範囲を調べる
+    /// 内部用のもの、条件が成立しないものに達した場合は、そのまま通り過ぎる。
+    fn cont_until_return(&mut self, ret_addr: u64, rsp: u64) -> Result<WaitStatus> {
         let pid = self.pid()?;
+        let target = ReturnTarget {
+            tid: pid,
+            addr: ret_addr,
+            rsp,
+        };
         loop {
             ptrace::cont(pid, None)?;
             let status = waitpid(pid, None)?;
@@ -427,14 +454,21 @@ impl Debugger {
             }
             let mut regs = registers::get_regs(pid)?;
             let addr = regs.rip.wrapping_sub(1);
-            if addr == target
-                || !self.is_internal_scope_breakpoint(addr)
+            if !self.breakpoints.contains_key(&addr)
+                || target.is_reached(pid, addr, regs.rsp)
                 || self.leaves_watch_scope(pid, addr, regs.rsp)
             {
                 return Ok(status);
             }
+            // 条件は、元の命令の位置に戻した状態で評価する。
+            let after_int3 = regs.rip;
             regs.rip = addr;
             registers::set_regs(pid, &regs)?;
+            if self.user_breakpoint_matches(addr).unwrap_or(true) {
+                regs.rip = after_int3;
+                registers::set_regs(pid, &regs)?;
+                return Ok(status);
+            }
             let status = self.single_step_raw()?;
             if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP))
                 || !is_single_step_trap(pid)
@@ -474,7 +508,7 @@ impl Debugger {
             tmp.enable(pid)?;
             self.breakpoints.insert(ret_addr, tmp);
         }
-        match self.cont_past_scope_breakpoints(ret_addr)? {
+        match self.cont_until_return(ret_addr, regs.rsp.wrapping_add(8))? {
             WaitStatus::Exited(tid, code) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
@@ -530,7 +564,11 @@ impl Debugger {
             tmp.enable(pid)?;
             self.breakpoints.insert(ret_addr, tmp);
         }
-        let prev_target = self.skip_target.replace(ret_addr);
+        let prev_target = self.skip_target.replace(ReturnTarget {
+            tid: pid,
+            addr: ret_addr,
+            rsp: regs.rbp.wrapping_add(16),
+        });
         self.cont()?;
         self.skip_target = prev_target;
         if !had_bp && !self.exited {
@@ -678,8 +716,9 @@ impl Debugger {
                             ptrace::cont(pid, None)?;
                             continue;
                         }
-                        if self.skip_target != Some(bp_addr)
+                        if !self.is_skip_target_reached(bp_addr)?
                             && (self.is_internal_scope_breakpoint(bp_addr)
+                                || self.is_internal_skip_target(bp_addr)
                                 || !self.breakpoint_condition_matches(bp_addr)?)
                         {
                             // Preserve faults, exits, and watchpoints encountered while

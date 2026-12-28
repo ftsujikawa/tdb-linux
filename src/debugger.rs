@@ -80,7 +80,7 @@ pub struct Debugger {
     /// 一時ブレークポイントのアドレス。メモリリーク追跡用の戻り値捕捉
     /// ブレークポイントが偶然同じアドレスになった場合に、追跡側が
     /// 勝手に実行を継続してしまわないようにするために参照する。
-    skip_target: Option<u64>,
+    skip_target: Option<ReturnTarget>,
     /// ハードウェアウォッチポイント (`watch` コマンド)。x86-64 のデバッグ
     /// レジスタ DR0-DR3 に対応するため最大4つ。`None` は未使用スロット。
     /// プロセスの再起動 (`run`) では引き継がない。
@@ -146,6 +146,22 @@ struct Watchpoint {
     last_value: u64,
     /// ローカル変数・仮引数の場合、その変数を持つ関数呼び出し。
     scope: Option<WatchScope>,
+}
+
+/// `next`/`nexti`/`up` などが待っている、関数呼び出しからの戻り先。再帰の
+/// 奥や別のスレッドも同じ `addr` を通るため、`tid` のスタックが `rsp` 以上
+/// まで戻ったかどうかで、待っている呼び出しから戻ったことを確かめる。
+#[derive(Clone, Copy)]
+struct ReturnTarget {
+    tid: Pid,
+    addr: u64,
+    rsp: u64,
+}
+
+impl ReturnTarget {
+    fn is_reached(&self, tid: Pid, rip: u64, rsp: u64) -> bool {
+        self.tid == tid && self.addr == rip && rsp >= self.rsp
+    }
 }
 
 /// ウォッチポイントの変数が有効な関数呼び出し。`tid` が `ret_addr` へ戻り、
