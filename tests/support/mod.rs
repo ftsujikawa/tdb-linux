@@ -38,15 +38,19 @@ pub fn tdb_bin() -> &'static str {
 /// を生成する。ソースより新しいバイナリが既にあれば再利用する。
 ///
 /// 複数のテストバイナリ (`tests/*.rs` はそれぞれ独立したプロセスとして
-/// ビルド・実行される) から並行に呼ばれても安全なように、一時ファイルへ
-/// 出力してから `rename` (同一ファイルシステム上ではアトミック) で
-/// 差し替える。2つのプロセスが同時に「未ビルド」と判定して2回コンパイル
-/// しても、どちらも同じソース・同じ引数から生成した妥当なバイナリなので
-/// 実害はない。
+/// ビルド・実行される) や、同じテストバイナリ内の複数スレッドから並行に
+/// 呼ばれるため、ファイルロックで「判定〜ビルド」を直列化し、必ず1回だけ
+/// ビルドする。重複してビルドすると、他のテストがデバッグ中のバイナリを
+/// `rename` で差し替えてしまい、`/proc/<pid>/maps` のパスが一致しなくなって
+/// tdb がロードアドレスを検出できなくなる。
 pub fn build_example_custom(bin_name: &str, src_name: &str, gcc_args: &[&str]) -> PathBuf {
     let dir = examples_dir();
     let src = dir.join(src_name);
     let out = dir.join(bin_name);
+    // スコープを抜けてファイルが閉じられると解放される。
+    let lock_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("build_examples.lock");
+    let lock = fs::File::create(&lock_path).expect("failed to create build lock file");
+    lock.lock().expect("failed to lock build lock file");
     let up_to_date = match (fs::metadata(&src), fs::metadata(&out)) {
         (Ok(s), Ok(o)) => o.modified().unwrap() >= s.modified().unwrap(),
         _ => false,
