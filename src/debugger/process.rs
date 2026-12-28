@@ -178,7 +178,12 @@ impl Debugger {
                     }
                     std::thread::sleep(Duration::from_micros(100));
                 }
-                Ok(WaitStatus::Stopped(_, Signal::SIGSTOP)) => {
+                // `waitid` は ptrace による停止を `Stopped` ではなく
+                // `PtraceEvent`(イベント番号0)として返す。
+                Ok(
+                    WaitStatus::Stopped(_, Signal::SIGSTOP)
+                    | WaitStatus::PtraceEvent(_, Signal::SIGSTOP, 0),
+                ) => {
                     let _ = waitpid(tid, Some(WaitPidFlag::__WALL));
                     self.pending_pause_stop.remove(&tid);
                     action(self);

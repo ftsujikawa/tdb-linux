@@ -674,3 +674,23 @@ fn slot_can_be_reused_with_a_narrower_unaligned_width() {
     session.send(&["quit"]);
     session.finish();
 }
+
+/// TC-WP-27: `watch`/`delete` のために止めたスレッドは、次の `continue` を
+/// 待たずに動き出す。`next` で他のスレッドの終了を待つ行もまたげる。
+#[test]
+fn paused_threads_run_again_right_after_watch_and_delete() {
+    let mut session = stop_in_running_target(&[], "/* writers are running */");
+    session.send(&["watch shared", "delete 2"]);
+    // `start` を抜け、3回の `pthread_join` をまたいで `return` の行まで進む。
+    let out = output_of(&mut session, &["next"; 9]);
+    let line = include_str!("../examples/watch_running_target.c")
+        .lines()
+        .position(|line| line.contains("return shared == WRITERS"))
+        .expect("return line should exist")
+        + 1;
+    assert_contains(&out, &format!("> {line:>3}\t"));
+    session.send(&["continue"]);
+    session.wait_for("プロセスは終了しました (code=0)", Duration::from_secs(10));
+    session.send(&["quit"]);
+    assert_not_contains(&session.finish(), "SIGSTOP");
+}
