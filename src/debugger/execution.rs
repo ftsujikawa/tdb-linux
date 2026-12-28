@@ -37,8 +37,8 @@ impl Debugger {
                 bp.disable(pid)?;
                 ptrace::step(pid, None)?;
                 match waitpid(pid, None)? {
-                    WaitStatus::Exited(_, code) => {
-                        self.mark_exited();
+                    WaitStatus::Exited(tid, code) => {
+                        self.mark_thread_exited(tid);
                         println!("{}", t!("dbg.process_exited", code = code));
                         return Ok(None);
                     }
@@ -162,13 +162,13 @@ impl Debugger {
     /// ブレークポイントの `int3` を踏んだ場合は `rip` をその場で補正する。
     fn classify_wait(&mut self, status: WaitStatus) -> Result<StepStop> {
         match status {
-            WaitStatus::Exited(_, code) => {
-                self.mark_exited();
+            WaitStatus::Exited(tid, code) => {
+                self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
                 Ok(StepStop::Exited)
             }
-            WaitStatus::Signaled(_, sig, _) => {
-                self.mark_exited();
+            WaitStatus::Signaled(tid, sig, _) => {
+                self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_signaled", sig = sig));
                 Ok(StepStop::Signaled)
             }
@@ -424,12 +424,12 @@ impl Debugger {
         }
         ptrace::cont(pid, None)?;
         match waitpid(pid, None)? {
-            WaitStatus::Exited(_, code) => {
-                self.mark_exited();
+            WaitStatus::Exited(tid, code) => {
+                self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
             }
-            WaitStatus::Signaled(_, sig, _) => {
-                self.mark_exited();
+            WaitStatus::Signaled(tid, sig, _) => {
+                self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_signaled", sig = sig));
             }
             WaitStatus::Stopped(_, Signal::SIGTRAP) => {

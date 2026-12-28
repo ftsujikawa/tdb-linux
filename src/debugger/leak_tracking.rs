@@ -163,12 +163,12 @@ impl Debugger {
         }
         ptrace::cont(pid, None)?;
         match waitpid(pid, None)? {
-            WaitStatus::Exited(_, code) => {
-                self.mark_exited();
+            WaitStatus::Exited(tid, code) => {
+                self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
             }
-            WaitStatus::Signaled(_, sig, _) => {
-                self.mark_exited();
+            WaitStatus::Signaled(tid, sig, _) => {
+                self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_signaled", sig = sig));
             }
             WaitStatus::Stopped(_, Signal::SIGTRAP) => {

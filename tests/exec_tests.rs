@@ -950,3 +950,46 @@ fn next_reports_exit_inside_tail_called_function() {
     assert_not_contains(&out, "エラー:");
     assert_contains(&out, "Language switched to 'en'");
 }
+
+/// TC-EXEC-19 (異常系): どのコマンドでプロセスが終了しても、以後のコマンドは
+/// `continue` で終了した場合と同じ「実行されていない」エラーになり、
+/// `run` で再起動できる。
+#[test]
+fn commands_after_exit_report_not_running_for_every_exit_path() {
+    let target = execution_target();
+    for command in ["continue", "step", "next", "stepi", "nexti"] {
+        // 引数 `s` では、数命令で `exit` システムコールに達する。
+        let mut session = Session::spawn(&target, &["s"]);
+        session.send(&["break exit_by_syscall", "run", "continue"]);
+        let mut attempts = 0;
+        while !session.sync().contains("プロセスは終了しました (code=9)") {
+            assert!(attempts < 5, "{command} should reach the exit");
+            attempts += 1;
+            session.send(&[command]);
+        }
+
+        let start = session.sync().len();
+        let commands = [
+            "continue",
+            "step",
+            "next",
+            "stepi",
+            "nexti",
+            "up",
+            "backtrace",
+            "print $rip",
+            "info registers",
+            "info threads",
+        ];
+        session.send(&commands);
+        let after_exit = session.sync()[start..].to_string();
+        assert_count(&after_exit, "プロセスは実行されていません", commands.len());
+        assert_not_contains(&after_exit, "ESRCH");
+
+        let start = session.sync().len();
+        session.send(&["run", "print $rip", "quit"]);
+        let restarted = session.finish()[start..].to_string();
+        assert_contains(&restarted, "プロセスを起動しました");
+        assert_contains(&restarted, "$rip = 0x");
+    }
+}

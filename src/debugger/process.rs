@@ -92,6 +92,15 @@ impl Debugger {
         DEBUGGEE_PID.store(0, Ordering::SeqCst);
     }
 
+    /// `step`/`next` など、フォーカス中のスレッドだけを待つ経路で `tid` の
+    /// 終了を検出した際の後始末。`mark_exited` に加え、終了したスレッドを
+    /// 記録から取り除く。残しておくと、以後のコマンドが「実行されていない」
+    /// ではなく、存在しない tid への ptrace 失敗 (`ESRCH`) を報告してしまう。
+    pub(super) fn mark_thread_exited(&mut self, tid: Pid) {
+        self.on_thread_gone(tid);
+        self.mark_exited();
+    }
+
     /// 新規スレッド `tid` を登録する(`PTRACE_O_TRACECLONE` による自動
     /// アタッチ検出時、`wait_and_report` から呼ぶ)。既存のウォッチポイントは
     /// DR レジスタがスレッドごとの状態のため、新しいスレッドにも同じ設定を
