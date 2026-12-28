@@ -320,3 +320,62 @@ fn user_breakpoint_on_program_entry_stops_once_with_tracking_enabled() {
     assert_contains(&out, "leak_target.c:24)");
     assert_not_contains(&out, "エラー:");
 }
+
+/// TC-LEAK-12: `malloc`/`calloc` の先頭に置いたブレークポイントで停止した
+/// 場合も、続けて実行すればその確保が記録され、解放とも対応付けられる。
+#[test]
+fn allocations_stopped_at_user_breakpoints_are_still_recorded() {
+    let target = static_leak_target();
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["leak on", "break main", "run", "continue"]);
+    let start = session.sync().len();
+    for name in ["malloc", "calloc"] {
+        let address = function_address(&target, name);
+        session.send(&[&format!("break *{address}")]);
+    }
+    // malloc(100)、malloc(200)、calloc(10, 16) の先頭で順に停止する。
+    session.send(&["continue"; 3]);
+    let stops = session.sync()[start..].to_string();
+    assert_count(&stops, "ブレークポイントで停止:", 3);
+    let start = session.sync().len();
+    session.send(&["delete 2", "delete 3", "continue", "leaks", "quit"]);
+    let out = session.finish()[start..].to_string();
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    assert_contains(&out, "200 バイト  確保元: malloc (");
+    assert_contains(&out, "leak_target.c:23)");
+    assert_contains(&out, "160 バイト  確保元: calloc (");
+    assert_contains(&out, "leak_target.c:24)");
+    assert_not_contains(&out, "leak_target.c:22)");
+    assert_not_contains(&out, "追跡外のポインタへの free");
+}
+
+/// TC-LEAK-13: `malloc` の実行中に停止して `leak off` すると、その呼び出しの
+/// 追跡はやめる。再び `leak on` すれば、以後の確保は記録される。
+#[test]
+fn leak_off_forgets_the_allocation_in_progress() {
+    let target = static_leak_target();
+    let malloc = function_address(&target, "malloc");
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "leak on",
+            "break leak_target.c:23",
+            "run",
+            "continue",
+            &format!("break *{malloc}"),
+            "continue",
+            "stepi",
+            "leak off",
+            "leak on",
+            "delete 2",
+            "continue",
+            "leaks",
+            "quit",
+        ],
+    );
+    assert_count(&out, "ブレークポイントで停止:", 2);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    assert_contains(&out, "leak_target.c:24)");
+    assert_not_contains(&out, "leak_target.c:23)");
+}

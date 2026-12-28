@@ -20,6 +20,7 @@ impl Debugger {
         self.leak.enabled = on;
         if !on {
             self.uninstall_leak_breakpoints();
+            self.leak.pending.clear();
         }
         println!(
             "{}",
@@ -134,8 +135,8 @@ impl Debugger {
             }
         }
         let Some(tid) = self.current_tid else { return };
-        let addrs: Vec<u64> = self.leak.entries.keys().copied().collect();
-        for addr in addrs {
+        // `malloc` 等の実行中に停止していた場合は、戻りアドレスの監視も再開する。
+        for addr in self.leak_breakpoint_addrs() {
             if !self.breakpoints.contains_key(&addr) {
                 let mut bp = Breakpoint::new(addr);
                 if bp.enable(tid).is_ok() {
@@ -190,26 +191,25 @@ impl Debugger {
     /// `ensure_leak_breakpoints_installed` で設置したブレークポイントを
     /// 取り除く。ユーザーが `break` で設置した実ブレークポイントと
     /// アドレスが重複している場合はそちらを優先し、取り除かない。
+    /// `malloc` 等の実行中に停止した場合に備え、戻り値を待っている呼び出しの
+    /// 記録 (`leak.pending`) は残す(次の `continue` で再び設置する)。
     pub(super) fn uninstall_leak_breakpoints(&mut self) {
         if self.current_tid.is_none() {
-            self.leak.pending.clear();
             return;
         }
-        let entry_addrs: Vec<u64> = self.leak.entries.keys().copied().collect();
-        for addr in entry_addrs {
+        for addr in self.leak_breakpoint_addrs() {
             if self.bp_ids.values().any(|&a| a == addr) {
                 continue;
             }
             let _ = self.remove_breakpoint(addr);
         }
-        let pending_addrs: Vec<u64> = self.leak.pending.keys().copied().collect();
-        for addr in pending_addrs {
-            if self.bp_ids.values().any(|&a| a == addr) {
-                continue;
-            }
-            let _ = self.remove_breakpoint(addr);
-        }
-        self.leak.pending.clear();
+    }
+
+    /// 追跡に使うブレークポイントのアドレス(関数のエントリと、実行中の
+    /// 呼び出しの戻りアドレス)。
+    fn leak_breakpoint_addrs(&self) -> Vec<u64> {
+        let entries = self.leak.entries.keys();
+        entries.chain(self.leak.pending.keys()).copied().collect()
     }
 
     /// malloc/calloc/realloc/free のアドレスを解決する。まずスタティック
