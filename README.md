@@ -673,7 +673,8 @@ cargo test --test location_tests boundary_cases
 cargo fmt --check
 ```
 
-DWARF 場所記述のテストは既存12件に正常系10件・異常系10件・境界値10件を加えた42件です。
+DWARF 場所記述のテストは既存12件に正常系10件・異常系10件・境界値10件を加えた42件と、
+型付きの値・XMM レジスタ・フレームベースの正常系・異常系・境界値を各10件加えた、計72件です。
 `examples/location_target.c` は最適化・フレームポインタ省略・DWARF 4/5・PIE/非PIE を、
 `examples/location_expr_target.S` は式・断片・範囲境界・エラーを明示的な DWARF で検証します。
 テストの出力取得では行頭の REPL プロンプトを除去し、本文とインデントを保持します。

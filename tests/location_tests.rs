@@ -679,3 +679,357 @@ mod boundary_cases {
         assert_not_contains(&out, "Error:");
     }
 }
+
+/// `location_expr_target.S` の関数 `name` の本体で停止して `commands` を実行する。
+fn in_frame_function(name: &str, commands: &[&str]) -> String {
+    let target = expression_target();
+    let bp = format!("break *{:#x}", symbol(&target, &format!("{name}_live")));
+    let mut script = vec!["lang en", "run", &bp, "continue"];
+    script.extend_from_slice(commands);
+    script.extend(["continue", "quit"]);
+    let out = run_script(&target, &[], &script);
+    assert_contains(&out, "Process exited (code=0)");
+    out
+}
+
+// 型付きの値・XMM レジスタ・フレームベースの正常系/異常系/境界値。
+mod value_normal_cases {
+    use super::*;
+
+    fn check(commands: &[&str], expected: &[&str]) {
+        let out = at_expression_start(commands);
+        for line in expected {
+            assert_contains(&out, line);
+        }
+        assert_not_contains(&out, "Error:");
+    }
+
+    /// `frame_local` の初期値が `initial` で、書き換えもできることを確認する。
+    fn check_frame_local(function: &str, initial: &str) {
+        let out = in_frame_function(
+            function,
+            &[
+                "print frame_local",
+                "set frame_local = -8",
+                "print frame_local",
+            ],
+        );
+        assert_contains(&out, &format!("frame_local = {initial}\n"));
+        assert_contains(&out, "frame_local = -8\n");
+        assert_not_contains(&out, "Error:");
+    }
+
+    #[test]
+    fn signed_typed_constants_keep_their_sign_at_each_width() {
+        check(
+            &["print i8_value", "print i16_value", "print i64_value"],
+            &[
+                "i8_value = -5\n",
+                "i16_value = -300\n",
+                "i64_value = -5000000000\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn unsigned_typed_constants_are_not_sign_extended() {
+        check(
+            &["print u8_value", "print u16_value", "print u32_value"],
+            &[
+                "u8_value = 200",
+                "u16_value = 60000\n",
+                "u32_value = 4000000000\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn floating_point_typed_constants_are_displayed_as_decimals() {
+        check(
+            &["print f32_value", "print f64_value"],
+            &["f32_value = 1.5\n", "f64_value = -2.25\n"],
+        );
+    }
+
+    #[test]
+    fn typed_operands_are_added_as_floating_point_numbers() {
+        check(&["print f64_sum"], &["f64_sum = 3.75\n"]);
+    }
+
+    #[test]
+    fn integer_operand_can_be_converted_to_double() {
+        check(&["print int_to_double"], &["int_to_double = 3\n"]);
+    }
+
+    #[test]
+    fn typed_dereference_reads_the_current_signed_memory_value() {
+        check(
+            &[
+                "print deref_i32",
+                "set memory_value = -7",
+                "print deref_i32",
+            ],
+            &["deref_i32 = 7\n", "deref_i32 = -7\n"],
+        );
+    }
+
+    #[test]
+    fn xmm_register_write_is_visible_to_typed_reads_and_keeps_other_registers() {
+        check(
+            &[
+                "set xmm_neighbor = 8.5",
+                "set xmm_double = 2.5",
+                "print xmm_double",
+                "print regval_double",
+                "print xmm_neighbor",
+                "set xmm_float = 0.5",
+                "print xmm_words",
+            ],
+            &[
+                "xmm_double = 2.5\n",
+                "regval_double = 2.5\n",
+                "xmm_neighbor = 8.5\n",
+                // 下位4バイトだけが0.5fになり、上位は2.5の上位4バイトのまま。
+                "xmm_words = {1056964608, 1074003968}\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn frame_base_held_in_a_register_locates_a_local_variable() {
+        check_frame_local("register_frame", "31");
+    }
+
+    #[test]
+    fn frame_base_given_as_a_computed_value_locates_a_local_variable() {
+        check_frame_local("value_frame", "32");
+    }
+
+    #[test]
+    fn frame_without_cfi_falls_back_to_the_frame_pointer() {
+        check_frame_local("no_cfi_frame", "35");
+    }
+}
+
+mod value_error_cases {
+    use super::*;
+
+    const UNAVAILABLE: &str = "Variable value is unavailable at this PC";
+    const READ_ONLY: &str = "Cannot write a variable described as a computed or constant value";
+
+    /// 各コマンドが `diagnostic` のエラーになり、レジスタとメモリを変えずに
+    /// 次のコマンドを実行できることを確認する。
+    fn rejected(commands: &[&str], diagnostic: &str) {
+        let mut script = commands.to_vec();
+        script.extend(["print/x $rax", "print/x $rdx", "print memory_value"]);
+        let out = at_expression_start(&script);
+        assert_count(&out, "Error:", commands.len());
+        assert_count(&out, diagnostic, commands.len());
+        assert_contains(&out, "$rax = 0x11223344");
+        assert_contains(&out, "$rdx = 0x55667788");
+        assert_contains(&out, "memory_value = 7\n");
+    }
+
+    fn rejected_in_frame(function: &str, diagnostic: &str) {
+        let out = in_frame_function(
+            function,
+            &["print frame_local", "set frame_local = 1", "print $rip"],
+        );
+        assert_count(&out, "Error:", 2);
+        assert_count(&out, diagnostic, 2);
+        assert_contains(&out, "$rip = 0x");
+    }
+
+    #[test]
+    fn arithmetic_on_operands_of_different_types_is_reported() {
+        rejected(&["print type_mismatch"], "invalid operand type: mismatch");
+    }
+
+    #[test]
+    fn division_by_zero_in_an_expression_is_reported() {
+        rejected(&["print divide_by_zero"], "division by zero");
+    }
+
+    #[test]
+    fn shifting_by_a_floating_point_amount_is_reported() {
+        rejected(&["print float_shift"], "invalid shift amount");
+    }
+
+    #[test]
+    fn typed_value_narrower_than_its_variable_is_unavailable() {
+        rejected(&["print narrow_value"], UNAVAILABLE);
+    }
+
+    #[test]
+    fn typed_dereference_of_a_null_address_reports_the_memory_error() {
+        rejected(&["print deref_null"], "Memory read failed");
+    }
+
+    #[test]
+    fn typed_and_register_derived_values_are_read_only() {
+        rejected(
+            &[
+                "set f64_value = 1",
+                "set regval_double = 1",
+                "set instruction_pointer = 0",
+            ],
+            READ_ONLY,
+        );
+    }
+
+    #[test]
+    fn unsupported_register_rejects_both_reads_and_writes() {
+        rejected(
+            &["print unknown_register", "set unknown_register = 1"],
+            "Unsupported DWARF register number: 63",
+        );
+    }
+
+    #[test]
+    fn xmm_register_piece_index_past_its_width_is_unavailable() {
+        rejected(&["print xmm_words[4]", "set xmm_words[4] = 1"], UNAVAILABLE);
+    }
+
+    #[test]
+    fn local_variable_without_a_frame_base_is_reported() {
+        rejected_in_frame("missing_frame", "No frame_base information available");
+    }
+
+    #[test]
+    fn local_variable_with_an_unavailable_frame_base_is_reported() {
+        rejected_in_frame("unavailable_frame", UNAVAILABLE);
+    }
+}
+
+mod value_boundary_cases {
+    use super::*;
+
+    fn check(commands: &[&str], expected: &[&str]) {
+        let out = at_expression_start(commands);
+        for line in expected {
+            assert_contains(&out, line);
+        }
+        assert_not_contains(&out, "Error:");
+    }
+
+    #[test]
+    fn signed_8_bit_typed_values_reach_both_limits() {
+        check(
+            &["print i8_min", "print i8_max"],
+            &["i8_min = -128", "i8_max = 127"],
+        );
+    }
+
+    #[test]
+    fn signed_16_bit_typed_values_reach_both_limits() {
+        check(
+            &["print i16_min", "print i16_max"],
+            &["i16_min = -32768\n", "i16_max = 32767\n"],
+        );
+    }
+
+    #[test]
+    fn signed_64_bit_typed_values_reach_both_limits() {
+        check(
+            &["print i64_min", "print i64_max"],
+            &[
+                "i64_min = -9223372036854775808\n",
+                "i64_max = 9223372036854775807\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn unsigned_typed_values_reach_their_maximum_at_each_width() {
+        check(
+            &[
+                "print u8_max",
+                "print u16_max",
+                "print u32_max",
+                "print/x u64_max",
+            ],
+            &[
+                "u8_max = 255",
+                "u16_max = 65535\n",
+                "u32_max = 4294967295\n",
+                "u64_max = 0xffffffffffffffff\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn special_floating_point_typed_values_are_preserved() {
+        check(
+            &[
+                "print f64_infinity",
+                "print f64_nan",
+                "print f64_negative_zero",
+            ],
+            &[
+                "f64_infinity = inf\n",
+                "f64_nan = NaN\n",
+                "f64_negative_zero = -0\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn conversion_to_8_bits_wraps_only_after_the_maximum() {
+        check(
+            &["print converted_255", "print converted_256"],
+            &["converted_255 = 255", "converted_256 = 0"],
+        );
+    }
+
+    #[test]
+    fn shift_reaches_the_top_bit_and_becomes_zero_at_the_word_size() {
+        check(
+            &["print/x shift_63", "print/x shift_64"],
+            &["shift_63 = 0x8000000000000000\n", "shift_64 = 0x0\n"],
+        );
+    }
+
+    #[test]
+    fn register_numbers_16_and_32_are_supported_but_33_is_not() {
+        let target = expression_target();
+        let start = symbol(&target, "location_expr_start");
+        let out = at_expression_start(&[
+            "print instruction_pointer",
+            "set xmm_last = -1.25",
+            "print xmm_last",
+            "print after_xmm",
+            "set after_xmm = 1",
+        ]);
+        assert_contains(&out, &format!("instruction_pointer = {start}\n"));
+        assert_contains(&out, "xmm_last = -1.25\n");
+        assert_count(&out, "Error:", 2);
+        assert_count(&out, "Unsupported DWARF register number: 33", 2);
+    }
+
+    #[test]
+    fn member_address_is_accepted_at_the_last_byte_and_rejected_past_it() {
+        // hi のアドレスは、last_address では 0xffffffffffffffff、
+        // past_address では64ビットを超える。
+        let last = at_expression_start(&["print last_address.hi", "print memory_value"]);
+        assert_count(&last, "Error:", 1);
+        assert_contains(&last, "Memory read failed");
+        assert_contains(&last, "memory_value = 7\n");
+
+        let past = at_expression_start(&["print past_address.hi", "print memory_value"]);
+        assert_count(&past, "Error:", 1);
+        assert_contains(&past, "Variable location or size is out of bounds");
+        assert_contains(&past, "memory_value = 7\n");
+    }
+
+    #[test]
+    fn xmm_register_array_ends_at_the_last_16_byte_element() {
+        let out = at_expression_start(&[
+            "set xmm_words[3] = 77",
+            "print xmm_words[3]",
+            "print xmm_words[4]",
+        ]);
+        assert_contains(&out, "xmm_words[3] = 77\n");
+        assert_count(&out, "Error:", 1);
+        assert_contains(&out, "Variable value is unavailable at this PC");
+    }
+}

@@ -12,6 +12,11 @@ main:
 /* DW_CFA_def_cfa_expression: DW_OP_breg6 +16. */
 .cfi_escape 0x0f,2,0x76,0x10
     subq $32,%rsp
+    call register_frame
+    call value_frame
+    call missing_frame
+    call unavailable_frame
+    call no_cfi_frame
     movl $0x11223344,%eax
     movl $0x55667788,%edx
     movl $0x101,%ecx
@@ -33,6 +38,36 @@ location_expr_end:
 .cfi_endproc
 .Lmain_end:
 .size main,.-main
+
+/* Functions whose frame bases use different kinds of DWARF locations.
+ * Each keeps \value in its only local variable, frame_local. */
+.macro frame_function name, value
+.globl \name
+.type \name,@function
+\name:
+    pushq %rbp
+    movq %rsp,%rbp
+    subq $16,%rsp
+    movl $\value,-4(%rbp)
+.globl \name\()_live
+\name\()_live:
+    nop
+    leave
+    ret
+.L\name\()_end:
+.size \name,.-\name
+.endm
+.macro frame_function_with_cfi name, value
+.cfi_startproc
+    frame_function \name,\value
+.cfi_endproc
+.endm
+    frame_function_with_cfi register_frame,31
+    frame_function_with_cfi value_frame,32
+    frame_function_with_cfi missing_frame,33
+    frame_function_with_cfi unavailable_frame,34
+/* Without CFI, the CFA falls back to %rbp+16. */
+    frame_function no_cfi_frame,35
 .data
 .Lstatic_memory:
 .long 73
@@ -62,6 +97,17 @@ location_expr_end:
 .uleb128 0x07
 .uleb128 0x40
 .uleb128 0x18
+.byte 0,0
+/* subprogram without frame_base: name, low_pc, high_pc */
+.uleb128 12
+.uleb128 0x2e
+.byte 1
+.uleb128 0x03
+.uleb128 0x08
+.uleb128 0x11
+.uleb128 0x01
+.uleb128 0x12
+.uleb128 0x07
 .byte 0,0
 /* variable: name, type, exprloc */
 .uleb128 3
@@ -214,6 +260,93 @@ var readonly_split,.Lint,0x50,0x93,2,0x9e,2,0x88,0x77,0x93,2
 var implicit_pointer,.Lpointer,0xa0,0,0,0,0,0
 var highest_bit,.Lbyte,0x50,0x9d,1,63,0x30,0x9f,0x9d,7,0
 var empty_piece,.Lint,0x50,0x93,0,0x51,0x93,4
+/* Addresses near the end of the address space, and shifts at the word size. */
+var last_address,.Lpair,0x0e,0xfb,0xff,0xff,0xff,0xff,0xff,0xff,0xff
+var past_address,.Lpair,0x0e,0xfc,0xff,0xff,0xff,0xff,0xff,0xff,0xff
+var shift_63,.Lulong,0x31,0x08,63,0x24,0x9f
+var shift_64,.Lulong,0x31,0x08,64,0x24,0x9f
+var divide_by_zero,.Lint,0x31,0x30,0x1b,0x9f
+var instruction_pointer,.Lulong,0x80,0,0x9f
+/* XMM registers: DWARF 17-32. 33 is the first number after them. */
+var xmm_double,.Ldouble,0x61
+var xmm_neighbor,.Ldouble,0x62
+var xmm_float,.Lfloat,0x61
+var xmm_words,.Larray,0x61
+var xmm_last,.Ldouble,0x90,32
+var after_xmm,.Ldouble,0x90,33
+/* DW_OP_const_type for each base type, followed by optional operators. */
+.macro typed name, type, base, data, size, value, operators:vararg
+.uleb128 3
+.asciz "\name"
+.long \type-.Lcu
+.uleb128 992f-991f
+991:
+.byte 0xa4
+.uleb128 \base-.Lcu
+.byte \size
+\data \value
+\operators
+.byte 0x9f
+992:
+.endm
+.macro operand base, data, size, value
+.byte 0xa4
+.uleb128 \base-.Lcu
+.byte \size
+\data \value
+.endm
+typed i8_value,.Lschar,.Lint8,.byte,1,-5
+typed i8_min,.Lschar,.Lint8,.byte,1,-128
+typed i8_max,.Lschar,.Lint8,.byte,1,127
+typed u8_value,.Lbyte,.Luint8,.byte,1,200
+typed u8_max,.Lbyte,.Luint8,.byte,1,255
+typed i16_value,.Lshort,.Lshort,.short,2,-300
+typed i16_min,.Lshort,.Lshort,.short,2,-32768
+typed i16_max,.Lshort,.Lshort,.short,2,32767
+typed u16_value,.Lushort,.Lushort,.short,2,60000
+typed u16_max,.Lushort,.Lushort,.short,2,65535
+typed u32_value,.Luint,.Luint,.long,4,4000000000
+typed u32_max,.Luint,.Luint,.long,4,0xffffffff
+typed i64_value,.Llong,.Llong,.quad,8,-5000000000
+typed i64_min,.Llong,.Llong,.quad,8,0x8000000000000000
+typed i64_max,.Llong,.Llong,.quad,8,0x7fffffffffffffff
+typed u64_max,.Lulong,.Lulong,.quad,8,0xffffffffffffffff
+typed f32_value,.Lfloat,.Lfloat,.float,4,1.5
+typed f64_value,.Ldouble,.Ldouble,.double,8,-2.25
+typed f64_infinity,.Ldouble,.Ldouble,.quad,8,0x7ff0000000000000
+typed f64_nan,.Ldouble,.Ldouble,.quad,8,0x7ff8000000000000
+typed f64_negative_zero,.Ldouble,.Ldouble,.quad,8,0x8000000000000000
+/* A 2-byte value cannot fill a 4-byte variable. */
+typed narrow_value,.Lint,.Lshort,.short,2,7
+.macro binary_double value, opcode
+operand .Ldouble,.double,8,\value
+.byte \opcode
+.endm
+.macro convert base
+.byte 0xa8
+.uleb128 \base-.Lcu
+.endm
+typed f64_sum,.Ldouble,.Ldouble,.double,8,1.5,binary_double 2.25,0x22
+typed type_mismatch,.Ldouble,.Lint,.long,4,1,binary_double 2.25,0x22
+typed float_shift,.Ldouble,.Ldouble,.double,8,1.5,binary_double 1.0,0x24
+typed int_to_double,.Ldouble,.Lint,.long,4,3,convert .Ldouble
+typed converted_255,.Lbyte,.Lint,.long,4,255,convert .Luint8
+typed converted_256,.Lbyte,.Lint,.long,4,256,convert .Luint8
+/* DW_OP_deref_type and DW_OP_regval_type. */
+.macro typed_access name, type, base, bytes:vararg
+.uleb128 3
+.asciz "\name"
+.long \type-.Lcu
+.uleb128 992f-991f
+991:
+.byte \bytes
+.uleb128 \base-.Lcu
+.byte 0x9f
+992:
+.endm
+typed_access deref_i32,.Lint,.Lint,0x76,0x7c,0xa6,4
+typed_access deref_null,.Lint,.Lint,0x30,0xa6,4
+typed_access regval_double,.Ldouble,.Ldouble,0xa5,17
 /* Typed constant references the CU-local base type. */
 .uleb128 3
 .asciz "typed"
@@ -243,6 +376,35 @@ var empty_piece,.Lint,0x50,0x93,0,0x51,0x93,4
 .long .Lint-.Lcu
 .uleb128 42
 .byte 0 /* end subprogram */
+.macro frame_die name, bytes:vararg
+.uleb128 2
+.asciz "\name"
+.quad \name
+.quad .L\name\()_end-\name
+.uleb128 992f-991f
+991:
+.byte \bytes
+992:
+var frame_local,.Lint,0x91,0x7c
+.byte 0
+.endm
+frame_die register_frame,0x56
+frame_die value_frame,0x76,0,0x9f
+frame_die unavailable_frame,0x93,8
+.uleb128 2
+.asciz "no_cfi_frame"
+.quad no_cfi_frame
+.quad .Lno_cfi_frame_end-no_cfi_frame
+.uleb128 1
+.byte 0x9c
+var frame_local,.Lint,0x91,0x6c
+.byte 0
+.uleb128 12
+.asciz "missing_frame"
+.quad missing_frame
+.quad .Lmissing_frame_end-missing_frame
+var frame_local,.Lint,0x91,0x7c
+.byte 0
 .Lint:
 .uleb128 4
 .asciz "int"
@@ -251,6 +413,47 @@ var empty_piece,.Lint,0x50,0x93,0,0x51,0x93,4
 .uleb128 4
 .asciz "unsigned char"
 .byte 8,1
+.Lschar:
+.uleb128 4
+.asciz "signed char"
+.byte 6,1
+.Lshort:
+.uleb128 4
+.asciz "short"
+.byte 5,2
+.Lushort:
+.uleb128 4
+.asciz "unsigned short"
+.byte 7,2
+.Luint:
+.uleb128 4
+.asciz "unsigned int"
+.byte 7,4
+.Llong:
+.uleb128 4
+.asciz "long"
+.byte 5,8
+.Lulong:
+.uleb128 4
+.asciz "unsigned long"
+.byte 7,8
+.Lfloat:
+.uleb128 4
+.asciz "float"
+.byte 4,4
+.Ldouble:
+.uleb128 4
+.asciz "double"
+.byte 4,8
+/* 8-bit types with the plain integer encodings, for typed operands. */
+.Lint8:
+.uleb128 4
+.asciz "int8"
+.byte 5,1
+.Luint8:
+.uleb128 4
+.asciz "uint8"
+.byte 7,1
 .Lpointer:
 .uleb128 7
 .long .Lint-.Lcu
