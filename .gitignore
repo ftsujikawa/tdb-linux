@@ -10,5 +10,6 @@
 /examples/orphan_target
 /examples/lock_target
 /examples/step_target
+/examples/tail_call_target
 /examples/.*.tmp.*
 /examples/.*.build.lock

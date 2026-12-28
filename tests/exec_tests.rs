@@ -869,3 +869,84 @@ fn line_steps_skip_mid_line_breakpoint_with_false_condition() {
         assert_contains(&out, "step_target.c:");
     }
 }
+
+/// `tail_call_target.c` で `marker` を含む行を `ファイル:行` の形で返す。
+fn tail_call_location(marker: &str) -> String {
+    let line = include_str!("../examples/tail_call_target.c")
+        .lines()
+        .position(|line| line.contains(marker))
+        .unwrap_or_else(|| panic!("missing marker {marker:?}"))
+        + 1;
+    format!("tail_call_target.c:{line}")
+}
+
+/// `tail_call_target` を引数 `args` で起動し、`entry` を含む行から `step` で
+/// 末尾呼び出しだけの関数へ入って、`tail` を含む行で停止した状態にする。
+fn stop_at_tail_call(args: &[&str], entry: &str, tail: &str) -> Session {
+    let mut session = Session::spawn(
+        &build_example("tail_call_target", "tail_call_target.c", &[]),
+        args,
+    );
+    session.send(&[
+        &format!("break {}", tail_call_location(entry)),
+        "run",
+        "continue",
+        "step",
+    ]);
+    // 関数の先頭行で止まった場合は、`jmp` のある行まで進める。
+    let tail_line = format!("{}\n", tail_call_location(tail));
+    if !session.sync().contains(&tail_line) {
+        session.send(&["step"]);
+    }
+    assert_contains(&session.sync(), &tail_line);
+    session
+}
+
+/// TC-EXEC-16: `next` が末尾呼び出し (`jmp`) でデバッグ情報の無い関数に
+/// 入った場合、その関数を最後まで実行し、呼び出し元の次の行で停止する。
+#[test]
+fn next_through_tail_call_returns_to_caller() {
+    let mut session = stop_at_tail_call(&[], "/* enters tail_sort */", "/* tail call */");
+    let start = session.sync().len();
+    session.send(&["next", "print values[0]", "backtrace", "continue", "quit"]);
+    let out = session.finish()[start..].to_string();
+    assert_contains(
+        &out,
+        &format!("{}\n", tail_call_location("/* after tail call */")),
+    );
+    // `qsort` が完了してから止まっている。
+    assert_contains(&out, "values[0] = 1");
+    assert_contains(&out, "in main+0x");
+    assert_not_contains(&out, "ブレークポイントで停止:");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
+
+/// TC-EXEC-17: TC-EXEC-16 の途中で、コールバック内のブレークポイントに
+/// 到達したら、そこで停止する。
+#[test]
+fn next_through_tail_call_stops_at_breakpoint_in_callback() {
+    let mut session = stop_at_tail_call(&[], "/* enters tail_sort */", "/* tail call */");
+    let start = session.sync().len();
+    session.send(&["break compare", "next", "backtrace", "continue", "quit"]);
+    let out = session.finish()[start..].to_string();
+    assert_count(&out, "ブレークポイントで停止:", 1);
+    assert_contains(
+        &out,
+        &format!("{}\n", tail_call_location("/* callback body */")),
+    );
+    assert_contains(&out, "in compare+0x");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
+
+/// TC-EXEC-18: `next` で入ったデバッグ情報の無い関数の中でプロセスが
+/// 終了した場合、終了を報告して REPL を継続する。
+#[test]
+fn next_reports_exit_inside_tail_called_function() {
+    let mut session = stop_at_tail_call(&["exit"], "/* enters tail_exit */", "/* tail exit */");
+    let start = session.sync().len();
+    session.send(&["next", "lang en", "quit"]);
+    let out = session.finish()[start..].to_string();
+    assert_count(&out, "プロセスは終了しました (code=7)", 1);
+    assert_not_contains(&out, "エラー:");
+    assert_contains(&out, "Language switched to 'en'");
+}
