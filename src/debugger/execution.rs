@@ -277,7 +277,10 @@ impl Debugger {
                         }
                         Some(_) => continue,
                         None => {
-                            self.finish_undebugged_frame()?;
+                            if !self.finish_undebugged_frame(from)? {
+                                self.show_stop_location(rip);
+                                return Ok(());
+                            }
                             if self.exited {
                                 return Ok(());
                             }
@@ -362,7 +365,10 @@ impl Debugger {
                             return Ok(());
                         }
                         None => {
-                            self.finish_undebugged_frame()?;
+                            if !self.finish_undebugged_frame(regs.rip)? {
+                                self.show_stop_location(rip);
+                                return Ok(());
+                            }
                             if self.exited {
                                 return Ok(());
                             }
@@ -409,12 +415,26 @@ impl Debugger {
 
     /// デバッグ情報のないコードに入ってしまった際、スタックトップの
     /// 戻りアドレス(`call` 直後なのでまだ `rsp` の指す位置にある)まで
-    /// 一時ブレークポイントで実行を進める。
-    fn finish_undebugged_frame(&mut self) -> Result<()> {
+    /// 一時ブレークポイントで実行を進める。`from` は直前に実行した命令の
+    /// アドレス。
+    ///
+    /// `main` やスレッド関数、コールバックの最後の `ret` でデバッグ情報の
+    /// ない呼び出し元へ戻った場合など、スタックトップが戻りアドレスでない
+    /// ときは、何も実行せずに `false` を返す。無関係な値を戻りアドレスと
+    /// みなすと、読み書きできないアドレスでエラーになるだけでなく、データ
+    /// 領域に `int3` を書き込んでしまう恐れがある。
+    fn finish_undebugged_frame(&mut self, from: u64) -> Result<bool> {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
+        let executed = self.read_mem_for_display(from, 4).unwrap_or_default();
+        if is_ret_instruction(&executed) {
+            return Ok(false);
+        }
         let ret_bytes = self.read_mem(regs.rsp, 8)?;
         let ret_addr = u64::from_ne_bytes(ret_bytes.try_into().unwrap());
+        if !self.follows_call_instruction(ret_addr) {
+            return Ok(false);
+        }
 
         let had_bp = self.breakpoints.contains_key(&ret_addr);
         if !had_bp {
@@ -447,7 +467,18 @@ impl Debugger {
                 bp.disable(pid)?;
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// `addr` の直前に `call` 命令があるか(= 戻りアドレスとしてあり得るか)。
+    fn follows_call_instruction(&self, addr: u64) -> bool {
+        // プレフィックスを含めても、call 命令はこの長さに収まる。
+        const MAX_CALL_LEN: u64 = 9;
+        (2..=MAX_CALL_LEN).any(|len| {
+            addr.checked_sub(len)
+                .and_then(|start| self.read_mem_for_display(start, len as usize).ok())
+                .is_some_and(|bytes| call_instruction_len(&bytes) == Some(len as usize))
+        })
     }
 
     /// 現在の関数の呼び出し元へ戻るまで実行を再開する (rbp チェインの
@@ -662,6 +693,12 @@ fn is_single_step_trap(pid: Pid) -> bool {
     ptrace::getsiginfo(pid).is_ok_and(|info| info.si_code == libc::TRAP_TRACE)
 }
 
+/// 先頭が near return (`ret` / `ret imm16`、`rep`/`bnd` 付きを含む) かどうか。
+fn is_ret_instruction(bytes: &[u8]) -> bool {
+    let opcode = bytes.iter().find(|b| !matches!(b, 0xF2 | 0xF3));
+    matches!(opcode, Some(0xC3 | 0xC2))
+}
+
 /// 先頭が call 命令であればその命令長を返す。
 /// legacy prefix / REX prefix と、E8 (call rel32) および FF /2, /3 (call r/m) に対応。
 fn call_instruction_len(bytes: &[u8]) -> Option<usize> {
@@ -717,7 +754,7 @@ fn call_instruction_len(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::call_instruction_len;
+    use super::{call_instruction_len, is_ret_instruction};
 
     #[test]
     fn call_length_accounts_for_prefixes_modrm_sib_and_displacement() {
@@ -740,6 +777,22 @@ mod tests {
         let non_calls: &[&[u8]] = &[&[], &[0x48], &[0xff], &[0xff, 0xe0], &[0x90]];
         for bytes in non_calls {
             assert_eq!(call_instruction_len(bytes), None, "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn return_instructions_are_recognized_with_prefixes_and_operands() {
+        for bytes in [&[0xc3][..], &[0xc2, 8, 0], &[0xf3, 0xc3], &[0xf2, 0xc3]] {
+            assert!(is_ret_instruction(bytes), "{bytes:x?}");
+        }
+        for bytes in [
+            &[][..],
+            &[0xf3],
+            &[0xe8, 0xc3],
+            &[0xe9, 0, 0, 0],
+            &[0xff, 0xd0],
+        ] {
+            assert!(!is_ret_instruction(bytes), "{bytes:x?}");
         }
     }
 }

@@ -379,3 +379,32 @@ fn lock_is_released_when_locked_thread_exits() {
     assert_contains(&out, "プロセスは終了しました (code=0)");
     assert_not_contains(&out, "SIGSEGV");
 }
+
+/// TC-THR-11: スレッド関数の最後の行で `step`/`next` すると、libc 側に
+/// 戻った所で停止し、続けて最後まで実行できる。
+#[test]
+fn line_steps_off_thread_function_end_stop_without_error() {
+    let target = build_example("lock_target", "lock_target.c", &["-pthread"]);
+    let end = include_str!("../examples/lock_target.c")
+        .lines()
+        .position(|line| line.contains("return NULL;"))
+        .expect("worker should return NULL")
+        + 2;
+    for command in ["step", "next"] {
+        let mut session = Session::spawn(&target, &[]);
+        session.send(&[&format!("break lock_target.c:{end}"), "run", "continue"]);
+        let start = session.sync().len();
+        session.send(&[command, command, "info threads"]);
+        let stepped = session.sync()[start..].to_string();
+        assert_not_contains(&stepped, "エラー:");
+        assert!(
+            stepped
+                .lines()
+                .any(|l| l.starts_with('*') && l.contains(" in ??")),
+            "should stop outside the thread function\n{stepped}"
+        );
+        session.send(&["continue"; 5]);
+        session.send(&["quit"]);
+        assert_contains(&session.finish(), "プロセスは終了しました (code=0)");
+    }
+}

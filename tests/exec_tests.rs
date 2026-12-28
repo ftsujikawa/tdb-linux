@@ -5,6 +5,7 @@ mod support;
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 use support::*;
@@ -991,5 +992,65 @@ fn commands_after_exit_report_not_running_for_every_exit_path() {
         let restarted = session.finish()[start..].to_string();
         assert_contains(&restarted, "プロセスを起動しました");
         assert_contains(&restarted, "$rip = 0x");
+    }
+}
+
+/// `target` を `breakpoint` で止め、関数の最後の行から `command` で
+/// デバッグ情報の無い呼び出し元へ戻ったときの出力と、続けて実行した
+/// 結果を確認する。
+fn assert_line_step_stops_in_undebugged_caller(target: &Path, breakpoint: &str, command: &str) {
+    let mut session = Session::spawn(target, &[]);
+    session.send(&[&format!("break {breakpoint}"), "run", "continue"]);
+    let start = session.sync().len();
+    // 1回目で呼び出し元に戻って止まり、2回目以降もエラーにならない。
+    session.send(&[command, "backtrace", command, "info threads"]);
+    let stepped = session.sync()[start..].to_string();
+    assert_not_contains(&stepped, "エラー: failed");
+    assert_not_contains(&stepped, "プロセスは終了しました");
+    assert_contains(&stepped, "#0  0x");
+    assert!(
+        stepped
+            .lines()
+            .find(|l| l.starts_with("#0 "))
+            .is_some_and(|l| l.ends_with("in ??")),
+        "should stop in the caller without debug info\n{stepped}"
+    );
+
+    let start = session.sync().len();
+    session.send(&["delete 1"]);
+    session.send(&["continue", "quit"]);
+    let out = session.finish()[start..].to_string();
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
+
+/// TC-EXEC-20: 関数の最後の行で `step`/`next` し、デバッグ情報の無い
+/// 呼び出し元(libc)へ戻った場合は、そこで停止する。
+#[test]
+fn line_steps_off_function_end_stop_in_undebugged_caller() {
+    let main_end = include_str!("../examples/step_target.c").lines().count();
+    let callback_end = step_target_line("/* callback body */") + 1;
+    for command in ["step", "next"] {
+        for line in [main_end, callback_end] {
+            assert_line_step_stops_in_undebugged_caller(
+                &step_target(),
+                &format!("step_target.c:{line}"),
+                command,
+            );
+        }
+    }
+}
+
+/// TC-EXEC-21: `run` 直後(動的リンカの先頭)で `step`/`next` しても
+/// エラーにならず、続けて実行できる。
+#[test]
+fn line_steps_right_after_run_do_not_fail() {
+    for command in ["step", "next"] {
+        let out = run_script(
+            &step_target(),
+            &[],
+            &["run", command, command, "continue", "quit"],
+        );
+        assert_not_contains(&out, "エラー:");
+        assert_contains(&out, "プロセスは終了しました (code=0)");
     }
 }
