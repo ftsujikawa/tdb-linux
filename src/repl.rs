@@ -468,8 +468,7 @@ fn handle_watch(dbg: &mut Debugger, rest: &[&str]) -> anyhow::Result<()> {
         };
         return dbg.add_watchpoint(addr, len, format!("*{:#x}", addr));
     }
-    let (addr, size) = dbg.variable_address_and_size(target)?;
-    dbg.add_watchpoint(addr, size as u8, target.to_string())
+    dbg.watch_variable(target)
 }
 
 fn handle_examine(dbg: &Debugger, cmd: &str, rest: &[&str]) -> anyhow::Result<()> {

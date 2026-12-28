@@ -198,7 +198,7 @@ impl Debugger {
             return;
         }
         for addr in self.leak_breakpoint_addrs() {
-            if self.bp_ids.values().any(|&a| a == addr) {
+            if self.bp_ids.values().any(|&a| a == addr) || self.is_watch_scope_end(addr) {
                 continue;
             }
             let _ = self.remove_breakpoint(addr);
@@ -407,7 +407,7 @@ impl Debugger {
             }
         }
 
-        if !self.bp_ids.values().any(|&a| a == addr) {
+        if !self.bp_ids.values().any(|&a| a == addr) && !self.is_watch_scope_end(addr) {
             self.remove_breakpoint(addr)?;
         }
         Ok(())

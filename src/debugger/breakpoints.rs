@@ -1,4 +1,4 @@
-use super::{parse_addr, source_path_matches, Debugger, PendingBreak, Watchpoint};
+use super::{parse_addr, source_path_matches, Debugger, PendingBreak, WatchScope, Watchpoint};
 use crate::breakpoint::{Breakpoint, INT3};
 use crate::disasm;
 use crate::dwarf_info;
@@ -190,13 +190,11 @@ impl Debugger {
         label: String,
         condition: Option<String>,
     ) -> Result<()> {
-        if self.breakpoints.contains_key(&addr) {
-            let existing_id = self
-                .bp_ids
-                .iter()
-                .find(|(_, &a)| a == addr)
-                .map(|(&id, _)| id)
-                .unwrap_or(0);
+        let existing_id = self
+            .bp_ids
+            .iter()
+            .find_map(|(&id, &a)| (a == addr).then_some(id));
+        if let Some(existing_id) = existing_id {
             bail!(
                 "{}",
                 t!(
@@ -207,7 +205,12 @@ impl Debugger {
             );
         }
         self.bp_ids.insert(id, addr);
-        let mut bp = Breakpoint::new(addr);
+        // ウォッチポイントの有効範囲を調べるための内部用のものが既にあれば、
+        // それをユーザーのブレークポイントとしても使う。
+        let mut bp = self
+            .breakpoints
+            .remove(&addr)
+            .unwrap_or_else(|| Breakpoint::new(addr));
         bp.condition = condition;
         if self.is_running() {
             if let Some(tid) = self.current_tid {
@@ -335,7 +338,14 @@ impl Debugger {
             .bp_ids
             .remove(&id)
             .ok_or_else(|| anyhow!("{}", t!("dbg.bp_not_found", id = id)))?;
-        self.remove_breakpoint(addr)?;
+        if self.is_watch_scope_end(addr) {
+            // 内部用としては引き続き必要なので、条件だけを取り除く。
+            if let Some(bp) = self.breakpoints.get_mut(&addr) {
+                bp.condition = None;
+            }
+        } else {
+            self.remove_breakpoint(addr)?;
+        }
         println!("{}", t!("dbg.bp_deleted", id = id));
         Ok(())
     }
@@ -351,28 +361,26 @@ impl Debugger {
         let Some(focus) = self.current_tid.filter(|_| !self.exited) else {
             return Ok(());
         };
-        // 元の命令自体が int3 なら、そこでの停止はプログラム自身のもの。
-        if bp.orig_byte() != INT3 {
-            self.removed_breakpoints.insert(addr);
-        }
         for &tid in &self.threads {
             if tid != focus {
                 let _ = bp.remove_from(tid);
             }
         }
-        bp.disable(focus)
+        let result = bp.disable(focus);
+        // 元の命令自体が int3 なら、そこでの停止はプログラム自身のもの。
+        if bp.orig_byte() != INT3 {
+            self.removed_breakpoints.insert(addr, bp);
+        }
+        result
     }
 
     /// スレッド `tid` が、既に取り除いたブレークポイントの `int3` を実行した
     /// 直後で停止していれば、本来の命令のアドレスを返す。
     pub(super) fn removed_breakpoint_hit(&self, tid: Pid, rip: u64) -> Option<u64> {
-        // `int3` による SIGTRAP の si_code (シングルステップ等と区別する)。
-        const SI_KERNEL: i32 = 0x80;
         let addr = rip.wrapping_sub(1);
-        (self.removed_breakpoints.contains(&addr)
+        (self.removed_breakpoints.contains_key(&addr)
             && !self.breakpoints.contains_key(&addr)
-            && ptrace::getsiginfo(tid)
-                .is_ok_and(|info| info.si_signo == libc::SIGTRAP && info.si_code == SI_KERNEL))
+            && is_int3_trap(tid))
         .then_some(addr)
     }
 
@@ -380,7 +388,7 @@ impl Debugger {
     /// 隣接するブレークポイントで報告済み(rip 補正済み)の停止と
     /// 取り違えないよう、`rip` 自体がブレークポイントの場合は除く。
     pub(super) fn stale_removed_breakpoint_hit(&self, tid: Pid, rip: u64) -> Option<u64> {
-        if self.breakpoints.contains_key(&rip) || self.removed_breakpoints.contains(&rip) {
+        if self.breakpoints.contains_key(&rip) || self.removed_breakpoints.contains_key(&rip) {
             return None;
         }
         self.removed_breakpoint_hit(tid, rip)
@@ -388,10 +396,11 @@ impl Debugger {
 
     // ---- ウォッチポイント ----
 
-    /// 変数名を解決してアドレスとサイズ(バイト数)を返す。まず現在の PC
-    /// のスコープのローカル変数/仮引数を探し、無ければグローバル変数を探す
-    /// (`show globals` と同じ探索)。`watch <変数名>` から使う。
-    pub fn variable_address_and_size(&self, name: &str) -> Result<(u64, u64)> {
+    /// 変数を監視する (`watch <変数名>`)。まず現在の PC のスコープの
+    /// ローカル変数/仮引数を探し、無ければグローバル変数を探す
+    /// (`show globals` と同じ探索)。前者は、関数から戻った時点で監視を
+    /// 終えられるように、現在の関数呼び出しと結び付ける。
+    pub fn watch_variable(&mut self, name: &str) -> Result<()> {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
         if self
@@ -400,7 +409,14 @@ impl Debugger {
             .is_some()
         {
             let (location, var) = self.resolve_variable(name)?;
-            return Ok((location.address()?, var.ty.byte_size()));
+            let addr = location.address()?;
+            let scope = self.watch_scope(addr, &var, &regs);
+            return self.install_watchpoint(
+                addr,
+                var.ty.byte_size() as u8,
+                name.to_string(),
+                scope,
+            );
         }
         let var = self
             .dwarf
@@ -408,14 +424,82 @@ impl Debugger {
             .iter()
             .find(|v| v.name == name)
             .ok_or_else(|| anyhow!("{}", t!("dbg.var_not_found", name = name)))?;
-        let addr = self.eval_location(&var.location, None, &regs)?;
-        Ok((addr.address()?, var.ty.byte_size()))
+        let addr = self.eval_location(&var.location, None, &regs)?.address()?;
+        self.install_watchpoint(addr, var.ty.byte_size() as u8, name.to_string(), None)
+    }
+
+    /// 現在の関数の変数 `var` (アドレス `addr`) が有効な関数呼び出しを
+    /// 求める。`static` 変数のようにフレームの外にあるものや、呼び出し元が
+    /// 分からない場合は `None`(自動では監視を終えない)。
+    fn watch_scope(
+        &self,
+        addr: u64,
+        var: &dwarf_info::VarInfo,
+        regs: &registers::Regs,
+    ) -> Option<WatchScope> {
+        /// 関数が `rsp` を下げずに使える領域 (System V ABI の red zone)。
+        const RED_ZONE: u64 = 128;
+        let cfa = self.call_frame_cfa(regs, var.location.context).ok()?;
+        // スタックで渡された仮引数は、CFA より上(呼び出し元のフレーム)にある。
+        if !var.is_param && !(regs.rsp.saturating_sub(RED_ZONE)..cfa).contains(&addr) {
+            return None;
+        }
+        let bytes = self.read_mem(cfa.checked_sub(8)?, 8).ok()?;
+        let ret_addr = bytes_to_u64(&bytes);
+        self.follows_call_instruction(ret_addr)
+            .then_some(WatchScope {
+                tid: self.current_tid?,
+                cfa,
+                ret_addr,
+            })
+    }
+
+    /// `addr` が、ウォッチポイントの有効範囲の終わりを検出するための
+    /// ブレークポイントの位置かどうか。
+    pub(super) fn is_watch_scope_end(&self, addr: u64) -> bool {
+        self.watchpoints
+            .iter()
+            .flatten()
+            .any(|wp| wp.scope.is_some_and(|scope| scope.ret_addr == addr))
+    }
+
+    /// `tid` が `addr` で停止し、いずれかのウォッチポイントの有効範囲を
+    /// 抜けたところかどうか。
+    pub(super) fn leaves_watch_scope(&self, tid: Pid, addr: u64, rsp: u64) -> bool {
+        self.watchpoints
+            .iter()
+            .flatten()
+            .any(|wp| wp.scope.is_some_and(|scope| scope.is_left(tid, addr, rsp)))
+    }
+
+    /// 戻り先のブレークポイントを通らずに(`longjmp` や、別のスレッドが
+    /// それを一時的に外している間に)関数を抜け、フレームが別の呼び出しに
+    /// 使われているかどうか。戻りアドレスは、関数が続いている間は変わらない。
+    fn is_frame_overwritten(&self, scope: &WatchScope) -> bool {
+        self.read_mem(scope.cfa - 8, 8)
+            .is_ok_and(|bytes| bytes_to_u64(&bytes) != scope.ret_addr)
+    }
+
+    /// `is_watch_scope_end` のうち、ユーザーのブレークポイントではないもの。
+    /// 再帰呼び出しや別のスレッドが到達しても、停止として報告しない。
+    pub(super) fn is_internal_scope_breakpoint(&self, addr: u64) -> bool {
+        self.is_watch_scope_end(addr) && !self.bp_ids.values().any(|&a| a == addr)
     }
 
     /// ハードウェアウォッチポイントを設置する (`watch` コマンド)。`addr` は
     /// `len` (1/2/4/8) バイト境界に整列している必要がある(x86-64 のデバッグ
     /// レジスタの制約)。DR0-DR3 の空きスロットを探して使うため、最大4つまで。
     pub fn add_watchpoint(&mut self, addr: u64, len: u8, label: String) -> Result<()> {
+        self.install_watchpoint(addr, len, label, None)
+    }
+
+    fn install_watchpoint(
+        &mut self,
+        addr: u64,
+        len: u8,
+        label: String,
+        scope: Option<WatchScope>,
+    ) -> Result<()> {
         if ![1u8, 2, 4, 8].contains(&len) {
             bail!("{}", t!("dbg.watch_bad_size"));
         }
@@ -454,6 +538,14 @@ impl Debugger {
             }
         }
 
+        if let Some(WatchScope { ret_addr, .. }) = scope {
+            if !self.breakpoints.contains_key(&ret_addr) {
+                let mut bp = Breakpoint::new(ret_addr);
+                bp.enable(current)?;
+                self.breakpoints.insert(ret_addr, bp);
+            }
+        }
+
         let id = self.next_bp_id;
         self.next_bp_id += 1;
         self.wp_ids.insert(id, slot);
@@ -462,6 +554,7 @@ impl Debugger {
             len,
             label: label.clone(),
             last_value,
+            scope,
         });
         println!(
             "{}",
@@ -501,11 +594,17 @@ impl Debugger {
     }
 
     fn delete_watchpoint(&mut self, id: u32) -> Result<()> {
+        self.remove_watchpoint(id)?;
+        println!("{}", t!("dbg.watch_deleted", id = id));
+        Ok(())
+    }
+
+    fn remove_watchpoint(&mut self, id: u32) -> Result<()> {
         let slot = self
             .wp_ids
             .remove(&id)
             .ok_or_else(|| anyhow!("{}", t!("dbg.watch_not_found", id = id)))?;
-        self.watchpoints[slot] = None;
+        let scope = self.watchpoints[slot].take().and_then(|wp| wp.scope);
         if !self.exited {
             // 設置時と同様、バックグラウンドで動いている(ptrace 停止して
             // いない)スレッドへの解除は失敗しうるためベストエフォートとする。
@@ -513,8 +612,82 @@ impl Debugger {
                 let _ = self.uninstall_watch_slot(tid, slot);
             }
         }
-        println!("{}", t!("dbg.watch_deleted", id = id));
+        if let Some(WatchScope { ret_addr, .. }) = scope {
+            if !self.is_breakpoint_needed(ret_addr) {
+                self.remove_breakpoint(ret_addr)?;
+            }
+        }
         Ok(())
+    }
+
+    /// `addr` のブレークポイントを、ユーザー・有効範囲の検出・リーク追跡の
+    /// いずれかがまだ使っているかどうか。
+    fn is_breakpoint_needed(&self, addr: u64) -> bool {
+        self.bp_ids.values().any(|&a| a == addr)
+            || self.is_watch_scope_end(addr)
+            || self.leak.pending.contains_key(&addr)
+            || self.leak.entries.contains_key(&addr)
+    }
+
+    /// フォーカス中のスレッドが関数から戻った直後で停止していれば、その
+    /// 関数の変数のウォッチポイントを削除し、報告メッセージを返す。`int3`
+    /// による停止なら `rip` を補正し、同じ位置で必要な他の処理(リーク追跡、
+    /// ユーザーのブレークポイントの報告)もここで済ませる。
+    fn expire_watchpoints(&mut self) -> Result<Vec<String>> {
+        let pid = self.pid()?;
+        if !self
+            .watchpoints
+            .iter()
+            .flatten()
+            .any(|wp| wp.scope.is_some())
+        {
+            return Ok(Vec::new());
+        }
+        let mut regs = registers::get_regs(pid)?;
+        let bp_addr = regs.rip.wrapping_sub(1);
+        let at_int3 = self.breakpoints.contains_key(&bp_addr) && is_int3_trap(pid);
+        let addr = if at_int3 { bp_addr } else { regs.rip };
+        let mut expired: Vec<(u32, String)> = self
+            .wp_ids
+            .iter()
+            .filter_map(|(&id, &slot)| {
+                let wp = self.watchpoints[slot].as_ref()?;
+                let scope = wp.scope?;
+                scope
+                    .is_left(pid, addr, regs.rsp)
+                    .then(|| (id, wp.label.clone()))
+            })
+            .collect();
+        if expired.is_empty() {
+            return Ok(Vec::new());
+        }
+        expired.sort_unstable();
+        if at_int3 {
+            regs.rip = addr;
+            registers::set_regs(pid, &regs)?;
+            if self.leak.enabled {
+                self.handle_leak_breakpoint(addr)?;
+            }
+        }
+        let mut messages = Vec::new();
+        for (id, label) in expired {
+            self.remove_watchpoint(id)?;
+            messages.push(t!("dbg.watch_scope_ended", id = id, label = label).to_string());
+        }
+        // 条件を評価できない場合も、通常の停止と同じく停止として扱う。
+        if self.bp_ids.values().any(|&a| a == addr)
+            && self.breakpoint_condition_matches(addr).unwrap_or(true)
+        {
+            messages.push(
+                t!(
+                    "dbg.bp_hit",
+                    addr = format!("{:#x}", addr),
+                    sym = self.symbol_at(addr)
+                )
+                .to_string(),
+            );
+        }
+        Ok(messages)
     }
 
     /// x86-64 の DR7 (デバッグ制御レジスタ) における `len` フィールドの符号化。
@@ -557,17 +730,48 @@ impl Debugger {
         Ok(())
     }
 
+    /// 削除や再設定のときに動作中だったため、`tid` のデバッグレジスタに
+    /// 古い設定が残っていて発火したのであれば、設定を直して `true` を返す
+    /// (呼び出し元は報告せずに再開してよい)。有効なウォッチポイントの発火や
+    /// シングルステップの完了も兼ねている場合は、設定だけを直す。
+    pub(super) fn clear_stale_watch_hit(&self, tid: Pid) -> Result<bool> {
+        const SINGLE_STEP: u64 = 1 << 14;
+        let dr6 = registers::read_dr(tid, 6)?;
+        let mut remaining = dr6;
+        for (slot, wp) in self.watchpoints.iter().enumerate() {
+            if dr6 & (1 << slot) == 0 {
+                continue;
+            }
+            let installed = registers::read_dr(tid, slot)?;
+            if wp.as_ref().is_some_and(|wp| wp.addr == installed) {
+                continue;
+            }
+            self.uninstall_watch_slot(tid, slot)?;
+            if let Some(wp) = wp {
+                self.install_watch_slot(tid, slot, wp.addr, wp.len)?;
+            }
+            remaining &= !(1 << slot);
+        }
+        if remaining == dr6 {
+            return Ok(false);
+        }
+        registers::write_dr(tid, 6, remaining)?;
+        Ok(remaining & (0b1111 | SINGLE_STEP) == 0)
+    }
+
     /// 直近の SIGTRAP がハードウェアウォッチポイントによるものかを DR6 で
     /// 調べる。該当すれば(旧値・新値を含む)報告メッセージを組み立てて
     /// 返し、`last_value` を更新したうえで DR6 をクリアする
     /// (古いステータスが次回の判定に残らないようにするため)。
-    /// ウォッチポイントでなければ `None`(呼び出し元は通常の SIGTRAP 処理を
-    /// 続ける)。
+    /// 関数から戻って有効範囲を抜けたウォッチポイントの削除も、停止として
+    /// 報告する。どちらでもなければ `None`(呼び出し元は通常の SIGTRAP
+    /// 処理を続ける)。
     pub(super) fn check_watchpoint_hit(&mut self) -> Result<Option<String>> {
         let pid = self.pid()?;
         let dr6 = registers::read_dr(pid, 6)?;
         if dr6 & 0b1111 == 0 {
-            return Ok(None);
+            let messages = self.expire_watchpoints()?;
+            return Ok((!messages.is_empty()).then(|| messages.join("\n")));
         }
         let mut messages = Vec::new();
         for slot in 0..4 {
@@ -579,12 +783,17 @@ impl Debugger {
                 .iter()
                 .find_map(|(&id, &s)| (s == slot).then_some(id));
             let Some(id) = id else { continue };
-            let Some((addr, len, label, old_value)) = self.watchpoints[slot]
+            let Some((addr, len, label, old_value, scope)) = self.watchpoints[slot]
                 .as_ref()
-                .map(|wp| (wp.addr, wp.len, wp.label.clone(), wp.last_value))
+                .map(|wp| (wp.addr, wp.len, wp.label.clone(), wp.last_value, wp.scope))
             else {
                 continue;
             };
+            if scope.is_some_and(|scope| scope.tid == pid && self.is_frame_overwritten(&scope)) {
+                self.remove_watchpoint(id)?;
+                messages.push(t!("dbg.watch_scope_ended", id = id, label = label).to_string());
+                continue;
+            }
             let bytes = self.read_mem(addr, len as usize)?;
             let new_value = bytes_to_u64(&bytes);
             if let Some(wp) = self.watchpoints[slot].as_mut() {
@@ -609,6 +818,14 @@ impl Debugger {
             Some(messages.join("\n"))
         })
     }
+}
+
+/// `tid` が `int3` の実行による SIGTRAP で停止しているかどうか
+/// (シングルステップやウォッチポイントによるものと区別する)。
+pub(super) fn is_int3_trap(tid: Pid) -> bool {
+    const SI_KERNEL: i32 = 0x80;
+    ptrace::getsiginfo(tid)
+        .is_ok_and(|info| info.si_signo == libc::SIGTRAP && info.si_code == SI_KERNEL)
 }
 
 /// 1/2/4/8バイトの生バイト列(リトルエンディアン)を `u64` へゼロ拡張する。

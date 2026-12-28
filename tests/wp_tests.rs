@@ -3,6 +3,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use std::time::Duration;
 use support::*;
 
 /// TC-WP-01 / TC-WP-05: `watch <変数名>` で書き込み監視を設定でき、
@@ -253,4 +254,256 @@ fn watch_covers_exactly_the_requested_width() {
     for value in ["0x102", "0x1ce", "0x100003c", "0x100000000000046"] {
         assert_contains(&out, &format!("新値 = {value}\n"));
     }
+}
+
+const SCOPE_ENDED: &str = "を削除しました: 変数の有効範囲(関数)を抜けました";
+
+/// `scope_target.c` の `marker` がある行番号。
+fn scope_line(marker: &str) -> usize {
+    include_str!("../examples/scope_target.c")
+        .lines()
+        .position(|line| line.contains(marker))
+        .expect("marker line should exist")
+        + 1
+}
+
+/// `scope_target.c` を `mode` で起動し、`marker` の行(条件付きも可)で停止する。
+fn stop_in_scope_target(mode: &str, marker: &str, condition: &str) -> Session {
+    let target = build_example("scope_target", "scope_target.c", &["-pthread"]);
+    let mut session = Session::spawn(&target, &[mode]);
+    let line = scope_line(marker);
+    session.send(&[
+        &format!("break scope_target.c:{line}{condition}"),
+        "run",
+        "continue",
+    ]);
+    assert_contains(&session.sync(), "ブレークポイントで停止:");
+    session
+}
+
+/// コマンドを実行し、その間の出力だけを返す。
+fn output_of(session: &mut Session, commands: &[&str]) -> String {
+    let start = session.sync().len();
+    session.send(commands);
+    session.sync()[start..].to_string()
+}
+
+/// TC-WP-11: ローカル変数の監視は、関数から戻った時点で削除を報告して
+/// 停止する。同じ場所を使う次の呼び出しでは停止せず、枠も空く。
+#[test]
+fn local_watchpoint_is_deleted_when_its_function_returns() {
+    let mut session = stop_in_scope_target("total", "/* total body */", "");
+    let out = output_of(
+        &mut session,
+        &["delete 1", "watch sum", "continue", "continue"],
+    );
+    assert_count(&out, "がトリガーされました: sum", 2);
+
+    let out = output_of(&mut session, &["continue", "print $rip", "i w"]);
+    assert_contains(&out, &format!("ウォッチポイント 2 (sum) {SCOPE_ENDED}"));
+    assert_not_contains(&out, "がトリガーされました");
+    // 呼び出し元の、戻った直後の位置が表示される。
+    let call = scope_line("sink = total(1);");
+    assert_contains(&out, &format!("> {call:>3}\t"));
+    assert_contains(&out, "ウォッチポイントは設定されていません");
+
+    let out = output_of(&mut session, &["continue"]);
+    assert_not_contains(&out, "ウォッチポイント");
+    assert_not_contains(&out, "停止");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-WP-12: どの実行コマンドで関数から戻っても、同じように削除される。
+#[test]
+fn every_execution_command_reports_the_end_of_the_watch_scope() {
+    for command in ["step", "next", "stepi", "nexti", "up", "continue"] {
+        let mut session = stop_in_scope_target("total", "/* total end */", "");
+        // 戻った後の2回目の `total` に入る前に確かめるため、1回ずつ進める。
+        let mut out = output_of(&mut session, &["delete 1", "watch sum"]);
+        for _ in 0..6 {
+            out += &output_of(&mut session, &[command]);
+            if out.contains(SCOPE_ENDED) {
+                break;
+            }
+        }
+        assert_count(&out, SCOPE_ENDED, 1);
+        assert_not_contains(&out, "エラー:");
+        // `rip` がずれていれば、以後の実行は正常に終わらない。
+        let out = output_of(&mut session, &["info watchpoints", "continue"]);
+        assert_contains(&out, "ウォッチポイントは設定されていません");
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+        session.send(&["quit"]);
+        session.finish();
+    }
+}
+
+/// TC-WP-13: スタックで渡された仮引数も対象になる。一方、`static` 変数と
+/// アドレスで指定した監視は、関数から戻っても残る。
+#[test]
+fn only_variables_of_the_frame_are_tied_to_the_function() {
+    let mut session = stop_in_scope_target("seventh", "/* seventh body */", "");
+    let out = output_of(&mut session, &["watch g", "continue", "continue"]);
+    assert_count(&out, "がトリガーされました: g", 1);
+    assert_contains(&out, &format!("ウォッチポイント 2 (g) {SCOPE_ENDED}"));
+    session.send(&["quit"]);
+    session.finish();
+
+    let mut session = stop_in_scope_target("total", "/* total body */", "");
+    let out = output_of(
+        &mut session,
+        &["delete 1", "watch calls", "watch *&sum 4", "i w"],
+    );
+    assert_contains(&out, "\n2: calls (");
+    // 1回の呼び出しごとに、sum は2回、calls は1回書き込まれる。
+    let out = output_of(&mut session, &["continue"; 6]);
+    assert_count(&out, "がトリガーされました: calls", 2);
+    assert_count(&out, "がトリガーされました: *0x", 4);
+    assert_not_contains(&out, SCOPE_ENDED);
+    let out = output_of(&mut session, &["delete 2", "delete 3", "continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-WP-14: 再帰の内側から同じアドレスへ戻っても、監視している呼び出しが
+/// 続いている間は削除も停止もしない。
+#[test]
+fn recursive_calls_do_not_end_the_watch_scope_early() {
+    let mut session = stop_in_scope_target("factorial", "/* factorial body */", " if n == 2");
+    let out = output_of(&mut session, &["delete 1", "watch result"]);
+    assert_contains(&out, "に設定しました");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "新値 = 0x1\n");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "新値 = 0x2\n");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, SCOPE_ENDED);
+    let out = output_of(&mut session, &["continue"]);
+    assert_not_contains(&out, "停止");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    session.finish();
+
+    // `next` でまたいだ呼び出しの奥で、同じアドレスを通る場合。
+    let mut session = stop_in_scope_target("nested", "/* nested call */", "");
+    let out = output_of(&mut session, &["watch local", "next"]);
+    let after = scope_line("/* after nested call */");
+    assert_contains(&out, &format!("> {after:>3}\t"));
+    assert_not_contains(&out, SCOPE_ENDED);
+    let out = output_of(&mut session, &["print depth", "continue", "continue"]);
+    assert_contains(&out, "depth = 1");
+    assert_count(&out, "がトリガーされました: local", 1);
+    assert_count(&out, SCOPE_ENDED, 1);
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-WP-15: 戻り先にユーザーのブレークポイントがあれば両方を報告する。
+/// どちらかを削除しても、もう片方は働き続ける。
+#[test]
+fn watch_scope_end_coexists_with_a_user_breakpoint() {
+    let mut return_address = String::new();
+    for (delete, scope_ends, breakpoint_hits) in
+        [("", 1, 1), ("delete 3", 1, 0), ("delete 2", 0, 1)]
+    {
+        let mut session = stop_in_scope_target("total", "/* total end */", "");
+        let out = output_of(&mut session, &["watch sum", "print *($rbp+8)"]);
+        let value = out
+            .lines()
+            .find_map(|line| line.strip_prefix("*($rbp+8) = "))
+            .and_then(|value| value.split_whitespace().next())
+            .unwrap_or_else(|| panic!("return address is missing\n{out}"));
+        return_address.replace_range(.., value);
+        let out = output_of(
+            &mut session,
+            &[&format!("break *{return_address}"), "info breakpoints"],
+        );
+        assert_contains(&out, "ブレークポイント 3 を ");
+        assert_not_contains(&out, "エラー:");
+        // 内部用のブレークポイントは一覧に現れない。
+        assert_count(&out, " <", 2);
+
+        let out = output_of(&mut session, &[delete, "delete 1", "continue"]);
+        assert_count(&out, SCOPE_ENDED, scope_ends);
+        assert_count(&out, "ブレークポイントで停止:", breakpoint_hits);
+        let out = output_of(&mut session, &["continue"]);
+        assert_not_contains(&out, "停止");
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+        session.send(&["quit"]);
+        session.finish();
+    }
+}
+
+/// TC-WP-16: 別のスレッドが同じアドレスを通っても、停止も削除もしない。
+#[test]
+fn other_threads_do_not_end_the_watch_scope() {
+    let mut session = stop_in_scope_target("threads", "/* first thread */", "");
+    let out = output_of(&mut session, &["delete 1", "watch seen", "continue"]);
+    assert_contains(&out, "がトリガーされました: seen");
+    // もう片方のスレッドが5回通り過ぎた後に、監視中のスレッドが戻る。
+    let out = output_of(&mut session, &["continue", "print id"]);
+    assert_count(&out, SCOPE_ENDED, 1);
+    assert_not_contains(&out, "停止");
+    assert_contains(&out, "id = 1\n");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-WP-17: 監視中に `fork` した子が、削除後に同じアドレスへ戻っても
+/// 正常に実行を続ける。
+#[test]
+fn forked_child_returns_past_the_deleted_scope_breakpoint() {
+    let mut session = stop_in_scope_target("fork", "/* spawn body */", "");
+    let out = output_of(
+        &mut session,
+        &["delete 1", "watch before", "continue", "continue"],
+    );
+    assert_count(&out, SCOPE_ENDED, 1);
+    // 子の終了を知らせる SIGCHLD でも一度停止する。
+    session.send(&["continue", "continue"]);
+    let out = session.wait_for("プロセスは終了しました (code=0)", Duration::from_secs(10));
+    assert_contains(&out, "code=3");
+    // 子に残ったウォッチポイントの設定でも停止しない。
+    assert_not_contains(&out, "停止 (SIGTRAP)");
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-WP-18: リーク追跡と併用しても、両方が働く。
+#[test]
+fn watch_scope_end_works_with_leak_tracking() {
+    let mut session = stop_in_scope_target("leak", "/* allocate body */", "");
+    let out = output_of(
+        &mut session,
+        &["leak on", "delete 1", "watch size", "continue", "continue"],
+    );
+    assert_count(&out, "がトリガーされました: size", 2);
+    let out = output_of(&mut session, &["continue"]);
+    assert_count(&out, SCOPE_ENDED, 1);
+    let out = output_of(&mut session, &["continue", "leaks"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    assert_contains(&out, "24 バイト  確保元: malloc (");
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-WP-19: `longjmp` で戻り先を通らずに抜けた場合は、同じ場所が
+/// 上書きされた時点で、トリガーではなく有効範囲の終わりとして報告する。
+#[test]
+fn watch_scope_left_by_longjmp_is_detected_at_the_next_write() {
+    let mut session = stop_in_scope_target("longjmp", "/* jump body */", "");
+    let out = output_of(&mut session, &["delete 1", "watch skipped", "continue"]);
+    assert_contains(&out, "がトリガーされました: skipped");
+    let out = output_of(&mut session, &["continue", "info watchpoints"]);
+    assert_count(&out, SCOPE_ENDED, 1);
+    assert_not_contains(&out, "がトリガーされました");
+    assert_contains(&out, "ウォッチポイントは設定されていません");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+    session.send(&["quit"]);
+    session.finish();
 }

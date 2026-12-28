@@ -1,3 +1,4 @@
+use super::breakpoints::is_int3_trap;
 use super::Debugger;
 use crate::breakpoint::Breakpoint;
 use crate::registers;
@@ -148,7 +149,7 @@ impl Debugger {
     }
 
     /// addr のシンボル名 (関数名) を解決する。見つからなければ "??"。
-    fn symbol_at(&self, runtime_addr: u64) -> String {
+    pub(super) fn symbol_at(&self, runtime_addr: u64) -> String {
         self.elf
             .find_by_addr(runtime_addr.wrapping_sub(self.load_bias))
             .map(|s| s.name.clone())
@@ -402,10 +403,46 @@ impl Debugger {
         if self.exited {
             return Ok(None);
         }
-        let pid = self.pid()?;
-        ptrace::cont(pid, None)?;
-        let status = waitpid(pid, None)?;
+        let status = self.cont_past_scope_breakpoints(ret_addr)?;
         Ok(Some((status, !had_bp)))
+    }
+
+    /// フォーカス中のスレッドを再開し、次の停止まで待つ。ウォッチポイントの
+    /// 有効範囲を調べる内部用のブレークポイントに、再帰呼び出しなどで
+    /// 到達しただけなら、そのまま通り過ぎる。`target` は呼び出し元が
+    /// 待っているアドレスで、内部用のものと重なっていても停止する。
+    fn cont_past_scope_breakpoints(&mut self, target: u64) -> Result<WaitStatus> {
+        let pid = self.pid()?;
+        loop {
+            ptrace::cont(pid, None)?;
+            let status = waitpid(pid, None)?;
+            if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP)) {
+                return Ok(status);
+            }
+            if !is_int3_trap(pid) {
+                if self.clear_stale_watch_hit(pid)? {
+                    continue;
+                }
+                return Ok(status);
+            }
+            let mut regs = registers::get_regs(pid)?;
+            let addr = regs.rip.wrapping_sub(1);
+            if addr == target
+                || !self.is_internal_scope_breakpoint(addr)
+                || self.leaves_watch_scope(pid, addr, regs.rsp)
+            {
+                return Ok(status);
+            }
+            regs.rip = addr;
+            registers::set_regs(pid, &regs)?;
+            let status = self.single_step_raw()?;
+            if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP))
+                || !is_single_step_trap(pid)
+                || registers::read_dr(pid, 6)? & 0b1111 != 0
+            {
+                return Ok(status);
+            }
+        }
     }
 
     /// デバッグ情報のないコードに入ってしまった際、スタックトップの
@@ -437,8 +474,7 @@ impl Debugger {
             tmp.enable(pid)?;
             self.breakpoints.insert(ret_addr, tmp);
         }
-        ptrace::cont(pid, None)?;
-        match waitpid(pid, None)? {
+        match self.cont_past_scope_breakpoints(ret_addr)? {
             WaitStatus::Exited(tid, code) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
@@ -464,7 +500,7 @@ impl Debugger {
     }
 
     /// `addr` の直前に `call` 命令があるか(= 戻りアドレスとしてあり得るか)。
-    fn follows_call_instruction(&self, addr: u64) -> bool {
+    pub(super) fn follows_call_instruction(&self, addr: u64) -> bool {
         // プレフィックスを含めても、call 命令はこの長さに収まる。
         const MAX_CALL_LEN: u64 = 9;
         (2..=MAX_CALL_LEN).any(|len| {
@@ -576,6 +612,13 @@ impl Debugger {
                 if let Some(addr) = self.removed_breakpoint_hit(tid, regs.rip) {
                     regs.rip = addr;
                     registers::set_regs(tid, &regs)?;
+                    // 取り除いたときに動作中だった `fork` の子には、まだ
+                    // `int3` が残っている。
+                    let _ = self.removed_breakpoints[&addr].remove_from(tid);
+                    self.resume_or_hold(tid);
+                    continue;
+                }
+                if self.clear_stale_watch_hit(tid)? {
                     self.resume_or_hold(tid);
                     continue;
                 }
@@ -636,7 +679,8 @@ impl Debugger {
                             continue;
                         }
                         if self.skip_target != Some(bp_addr)
-                            && !self.breakpoint_condition_matches(bp_addr)?
+                            && (self.is_internal_scope_breakpoint(bp_addr)
+                                || !self.breakpoint_condition_matches(bp_addr)?)
                         {
                             // Preserve faults, exits, and watchpoints encountered while
                             // executing the instruction hidden by a false condition.

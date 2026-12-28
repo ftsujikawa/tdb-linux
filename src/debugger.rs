@@ -60,7 +60,9 @@ pub struct Debugger {
     /// 取り除いたブレークポイントのアドレス。フォーカス外のスレッドが、
     /// 取り除く前に `int3` を実行して未報告のまま停止していることがある。
     /// その停止を後で検出したときに、rip を戻して再開するために使う。
-    removed_breakpoints: HashSet<u64>,
+    /// 動作中だった `fork` の子には `int3` が残っていることもあるため、
+    /// 元の命令も保持する。
+    removed_breakpoints: HashMap<u64, Breakpoint>,
     /// 未実行のときに指定されたブレークポイント(番号→場所と条件)。番号は
     /// 指定時に割り当て(`bp_ids` と共通の通し番号)、起動時に解決する。
     pending_breaks: BTreeMap<u32, PendingBreak>,
@@ -142,6 +144,26 @@ struct Watchpoint {
     /// 直前に観測した値。トリガー時の「旧値」として使い、その後は新しい
     /// 値で更新する。
     last_value: u64,
+    /// ローカル変数・仮引数の場合、その変数を持つ関数呼び出し。
+    scope: Option<WatchScope>,
+}
+
+/// ウォッチポイントの変数が有効な関数呼び出し。`tid` が `ret_addr` へ戻り、
+/// スタックがフレームの外 (`cfa` 以上) まで戻った時点で有効範囲を抜ける。
+/// `ret_addr` には内部用のブレークポイントを設置しておく。
+#[derive(Clone, Copy)]
+struct WatchScope {
+    tid: Pid,
+    cfa: u64,
+    ret_addr: u64,
+}
+
+impl WatchScope {
+    /// `tid` が `rip`/`rsp` で停止しているとき、この呼び出しから戻った
+    /// 直後かどうか。再帰呼び出しも同じアドレスへ戻るため、`rsp` も調べる。
+    fn is_left(&self, tid: Pid, rip: u64, rsp: u64) -> bool {
+        self.tid == tid && self.ret_addr == rip && rsp >= self.cfa
+    }
 }
 
 impl Debugger {
@@ -156,7 +178,7 @@ impl Debugger {
             pid: None,
             load_bias: 0,
             breakpoints: HashMap::new(),
-            removed_breakpoints: HashSet::new(),
+            removed_breakpoints: HashMap::new(),
             pending_breaks: BTreeMap::new(),
             next_bp_id: 1,
             bp_ids: HashMap::new(),

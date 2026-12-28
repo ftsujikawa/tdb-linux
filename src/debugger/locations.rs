@@ -144,7 +144,11 @@ impl Debugger {
             .ok_or_else(|| anyhow!("{}", t!("dbg.reg_get_failed", name = name)))
     }
 
-    fn call_frame_cfa(&self, regs: &registers::Regs, context: ExpressionContext) -> Result<u64> {
+    pub(super) fn call_frame_cfa(
+        &self,
+        regs: &registers::Regs,
+        context: ExpressionContext,
+    ) -> Result<u64> {
         match self.dwarf.cfa(regs.rip.wrapping_sub(self.load_bias))? {
             Some(CfaDescription::Register(register, offset)) => Ok(self
                 .dwarf_reg_value(register.0, regs)?

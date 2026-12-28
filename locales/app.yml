@@ -380,6 +380,9 @@ dbg.watch_not_found:
 dbg.watch_deleted:
   ja: "ウォッチポイント %{id} を削除しました"
   en: "Watchpoint %{id} deleted"
+dbg.watch_scope_ended:
+  ja: "ウォッチポイント %{id} (%{label}) を削除しました: 変数の有効範囲(関数)を抜けました"
+  en: "Watchpoint %{id} (%{label}) deleted: execution left the function its variable belongs to"
 dbg.watch_triggered:
   ja: "ウォッチポイント %{id} がトリガーされました: %{label} (%{addr})\n  旧値 = %{old}\n  新値 = %{new}"
   en: "Watchpoint %{id} triggered: %{label} (%{addr})\n  old value = %{old}\n  new value = %{new}"
