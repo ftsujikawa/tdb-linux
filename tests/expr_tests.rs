@@ -720,3 +720,42 @@ fn negative_index_refers_to_the_preceding_element() {
     assert_contains(&out, "matrix = {{9, 2}, {3, 4}}");
     assert_not_contains(&out, "Error:");
 }
+
+/// TC-EXPR-20: 先頭から16MiB以上離れた要素も、配列とポインタの両方から
+/// 読み書きできる。
+#[test]
+fn elements_beyond_16_mib_can_be_read_and_written() {
+    let target = build_example("large_array_target", "large_array_target.c", &[]);
+    let line = include_str!("../examples/large_array_target.c")
+        .lines()
+        .position(|line| line.contains("/* inspect large array */"))
+        .expect("inspection line should exist")
+        + 1;
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "lang en",
+            &format!("break large_array_target.c:{line}"),
+            "run",
+            "continue",
+            "print values[4194303]",
+            "print values[4194304]",
+            "print ptr[4194304]",
+            "print ptr[7999999]",
+            "set values[7999999] = 42",
+            "print ptr[7999999]",
+            "continue",
+            "quit",
+        ],
+    );
+
+    assert_contains(&out, "values[4194303] = 5");
+    assert_contains(&out, "values[4194304] = 6");
+    assert_contains(&out, "ptr[4194304] = 6");
+    assert_contains(&out, "ptr[7999999] = 7");
+    assert_contains(&out, "ptr[7999999] = 42");
+    // 対象プログラムも、書き換えた値を読めれば0で終了する。
+    assert_contains(&out, "Process exited (code=0)");
+    assert_not_contains(&out, "Error:");
+}

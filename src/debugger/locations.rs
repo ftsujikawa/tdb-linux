@@ -335,9 +335,6 @@ impl Debugger {
                 let last = first
                     .checked_add(stop - begin)
                     .ok_or_else(|| anyhow!("{}", t!("dbg.location_bounds")))?;
-                if last > 16 * 1024 * 1024 * 8 {
-                    bail!("{}", t!("dbg.location_bounds"));
-                }
                 let byte_start = first / 8;
                 let byte_end = last.div_ceil(8);
                 let mut data = match &piece.location {
