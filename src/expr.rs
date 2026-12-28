@@ -1,8 +1,9 @@
 use crate::debugger::Debugger;
 use anyhow::{bail, Result};
 use lrlex::lrlex_mod;
-use lrpar::lrpar_mod;
+use lrpar::{lrpar_mod, Lexeme, Lexer, NonStreamingLexer};
 use rust_i18n::t;
+use std::fmt;
 
 lrlex_mod!("expr.l");
 lrpar_mod!("expr.y");
@@ -22,17 +23,23 @@ lrpar_mod!("expr.y");
 // (`Debugger` への参照をパーサーのアクションへ渡す標準的な方法が
 // 不確実なため、パースと評価を分離した設計にしている)。
 
-/// 式の評価結果。整数または浮動小数点数。
+/// 式の評価結果。整数または浮動小数点数。`UInt` は、符号なし64ビット型の
+/// 変数と、`i64` に収まらない整数リテラルに使う(それより小さい符号なし型は
+/// `i64` で正しく表せるため `Int` のまま扱う)。
 #[derive(Debug, Clone, Copy)]
 pub enum Value {
     Int(i64),
+    UInt(u64),
     Float(f64),
 }
 
 impl Value {
+    /// 整数としての値。`UInt` は同じビット列の `i64` になるため、アドレスや
+    /// メモリへ書き込む値としてそのまま使える。
     pub fn as_i64(self) -> i64 {
         match self {
             Value::Int(i) => i,
+            Value::UInt(u) => u as i64,
             Value::Float(f) => f as i64,
         }
     }
@@ -40,6 +47,7 @@ impl Value {
     pub fn as_f64(self) -> f64 {
         match self {
             Value::Int(i) => i as f64,
+            Value::UInt(u) => u as f64,
             Value::Float(f) => f,
         }
     }
@@ -47,6 +55,7 @@ impl Value {
     pub fn is_truthy(self) -> bool {
         match self {
             Self::Int(i) => i != 0,
+            Self::UInt(u) => u != 0,
             Self::Float(f) => f != 0.0,
         }
     }
@@ -54,16 +63,53 @@ impl Value {
     fn is_float(self) -> bool {
         matches!(self, Value::Float(_))
     }
-}
 
-fn require_int(v: Value, op: &str) -> Result<i64> {
-    match v {
-        Value::Int(i) => Ok(i),
-        Value::Float(_) => bail!("{}", t!("expr.float_op_unsupported", op = op)),
+    fn is_unsigned(self) -> bool {
+        matches!(self, Value::UInt(_))
+    }
+
+    /// ビット列 `bits` を、`unsigned` に応じた整数にする。
+    fn from_bits(bits: i64, unsigned: bool) -> Self {
+        if unsigned {
+            Value::UInt(bits as u64)
+        } else {
+            Value::Int(bits)
+        }
     }
 }
 
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Int(i) => i.fmt(f),
+            Value::UInt(u) => u.fmt(f),
+            Value::Float(v) => v.fmt(f),
+        }
+    }
+}
+
+/// 10進または16進 (`0x`) の整数リテラルを読む。64ビットに収まらなければ
+/// `None`。
+fn parse_integer(text: &str) -> Option<Value> {
+    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+    let value = match hex {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    }
+    .ok()?;
+    Some(i64::try_from(value).map_or(Value::UInt(value), Value::Int))
+}
+
+fn require_int(v: Value, op: &str) -> Result<i64> {
+    if v.is_float() {
+        bail!("{}", t!("expr.float_op_unsupported", op = op));
+    }
+    Ok(v.as_i64())
+}
+
 /// 二項演算を行う。どちらかが浮動小数点数なら両方を f64 に昇格して計算する。
+/// 整数の結果は、C と同じくどちらかが符号なし64ビットなら符号なしにする
+/// (加減乗算のビット列は符号の有無によらず同じ)。
 fn numeric_binop(
     l: Value,
     r: Value,
@@ -73,7 +119,10 @@ fn numeric_binop(
     if l.is_float() || r.is_float() {
         Value::Float(float_op(l.as_f64(), r.as_f64()))
     } else {
-        Value::Int(int_op(l.as_i64(), r.as_i64()))
+        Value::from_bits(
+            int_op(l.as_i64(), r.as_i64()),
+            l.is_unsigned() || r.is_unsigned(),
+        )
     }
 }
 
@@ -128,7 +177,7 @@ pub enum RawChainStep {
 
 #[derive(Debug, Clone)]
 pub enum RawExpr {
-    Num(i64),
+    Num(Value),
     Float(f64),
     Reg(String),
     Ident(String),
@@ -145,6 +194,13 @@ pub enum RawExpr {
 fn parse_to_ast(input: &str) -> Result<RawExpr> {
     let lexerdef = expr_l::lexerdef();
     let lexer = lexerdef.lexer(input);
+    // 構文解析のアクションはエラーを返せないため、範囲外の整数は先に拒否する。
+    for lexeme in lexer.iter().flatten() {
+        let text = lexer.span_str(lexeme.span());
+        if lexeme.tok_id() == expr_l::N_NUM && parse_integer(text).is_none() {
+            bail!("{}", t!("expr.integer_out_of_range", text = text));
+        }
+    }
     let (res, errs) = expr_y::parse(&lexer);
     if !errs.is_empty() {
         let msgs: Vec<String> = errs
@@ -163,20 +219,25 @@ fn parse_to_ast(input: &str) -> Result<RawExpr> {
 /// ここで初めて発生する)。
 fn eval_ast(ast: &RawExpr, dbg: &Debugger) -> Result<Value> {
     match ast {
-        RawExpr::Num(n) => Ok(Value::Int(*n)),
+        RawExpr::Num(n) => Ok(*n),
         RawExpr::Float(f) => Ok(Value::Float(*f)),
         RawExpr::Reg(name) => Ok(Value::Int(dbg.get_reg(name)? as i64)),
         RawExpr::Ident(name) => dbg.read_variable(name),
+        // 2^63 は i64 に収まらないが、符号を付けた -2^63 は収まる。
+        RawExpr::Unary(UnOp::Neg, inner) if matches!(**inner, RawExpr::Num(Value::UInt(n)) if n == 1 << 63) => {
+            Ok(Value::Int(i64::MIN))
+        }
         RawExpr::Unary(op, inner) => {
             let v = eval_ast(inner, dbg)?;
             match op {
                 UnOp::Neg => Ok(match v {
                     Value::Int(i) => Value::Int(i.wrapping_neg()),
+                    Value::UInt(u) => Value::UInt(u.wrapping_neg()),
                     Value::Float(f) => Value::Float(-f),
                 }),
                 UnOp::Plus => Ok(v),
                 UnOp::LogicalNot => Ok(Value::Int((!v.is_truthy()) as i64)),
-                UnOp::Not => Ok(Value::Int(!require_int(v, "~")?)),
+                UnOp::Not => Ok(Value::from_bits(!require_int(v, "~")?, v.is_unsigned())),
             }
         }
         RawExpr::Deref(inner) => {
@@ -205,6 +266,8 @@ fn eval_ast(ast: &RawExpr, dbg: &Debugger) -> Result<Value> {
 }
 
 fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value> {
+    // C の通常の算術変換と同じく、片方でも符号なし64ビットなら符号なしで計算する。
+    let unsigned = l.is_unsigned() || r.is_unsigned();
     match op {
         BinOp::LogicalAnd | BinOp::LogicalOr => Ok(Value::Int(r.is_truthy() as i64)),
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -223,6 +286,8 @@ fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value> {
             }
             let result = if l.is_float() || r.is_float() {
                 compare!(l.as_f64(), r.as_f64())
+            } else if unsigned {
+                compare!(l.as_i64() as u64, r.as_i64() as u64)
             } else {
                 compare!(l.as_i64(), r.as_i64())
             };
@@ -239,6 +304,9 @@ fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value> {
                 if rv == 0 {
                     bail!("{}", t!("expr.div_by_zero"));
                 }
+                if unsigned {
+                    return Ok(Value::UInt((l.as_i64() as u64).wrapping_div(rv as u64)));
+                }
                 Ok(Value::Int(l.as_i64().wrapping_div(rv)))
             }
         }
@@ -250,19 +318,38 @@ fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value> {
                 if rv == 0 {
                     bail!("{}", t!("expr.rem_by_zero"));
                 }
+                if unsigned {
+                    return Ok(Value::UInt((l.as_i64() as u64).wrapping_rem(rv as u64)));
+                }
                 Ok(Value::Int(l.as_i64().wrapping_rem(rv)))
             }
         }
-        BinOp::And => Ok(Value::Int(require_int(l, "&")? & require_int(r, "&")?)),
-        BinOp::Or => Ok(Value::Int(require_int(l, "|")? | require_int(r, "|")?)),
-        BinOp::Xor => Ok(Value::Int(require_int(l, "^")? ^ require_int(r, "^")?)),
+        BinOp::And => Ok(Value::from_bits(
+            require_int(l, "&")? & require_int(r, "&")?,
+            unsigned,
+        )),
+        BinOp::Or => Ok(Value::from_bits(
+            require_int(l, "|")? | require_int(r, "|")?,
+            unsigned,
+        )),
+        BinOp::Xor => Ok(Value::from_bits(
+            require_int(l, "^")? ^ require_int(r, "^")?,
+            unsigned,
+        )),
         BinOp::Shl => {
             let rv = require_int(r, "<<")?;
-            Ok(Value::Int(require_int(l, "<<")?.wrapping_shl(rv as u32)))
+            // シフトの結果の型は、左辺だけで決まる。
+            let bits = require_int(l, "<<")?.wrapping_shl(rv as u32);
+            Ok(Value::from_bits(bits, l.is_unsigned()))
         }
         BinOp::Shr => {
             let rv = require_int(r, ">>")?;
-            Ok(Value::Int(require_int(l, ">>")?.wrapping_shr(rv as u32)))
+            let bits = require_int(l, ">>")?;
+            Ok(if l.is_unsigned() {
+                Value::UInt((bits as u64).wrapping_shr(rv as u32))
+            } else {
+                Value::Int(bits.wrapping_shr(rv as u32))
+            })
         }
     }
 }
@@ -274,7 +361,12 @@ fn resolve_chain_steps(steps: &[RawChainStep], dbg: &Debugger) -> Result<Vec<Cha
         .iter()
         .map(|s| match s {
             RawChainStep::Field(name) => Ok(ChainStep::Field(name.clone())),
-            RawChainStep::Index(expr) => Ok(ChainStep::Index(eval_ast(expr, dbg)?.as_i64())),
+            RawChainStep::Index(expr) => Ok(ChainStep::Index(match eval_ast(expr, dbg)? {
+                // 負の添字とみなして手前の要素を読み書きしないようにする。
+                Value::UInt(u) => i64::try_from(u)
+                    .map_err(|_| anyhow::anyhow!("{}", t!("dbg.location_bounds")))?,
+                value => value.as_i64(),
+            })),
         })
         .collect()
 }

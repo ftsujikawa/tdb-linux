@@ -274,14 +274,12 @@ impl Debugger {
         }
         let value = self.read_typed_value(&addr, &var.ty)?;
         Ok(match value {
-            expr::Value::Float(f) if self.print_pretty => format!("({}){}", var.ty.type_name(), f),
-            expr::Value::Float(f) => f.to_string(),
             expr::Value::Int(i) if var.is_pointer && self.print_pretty => {
                 format!("({}){:#x}", var.ty.type_name(), i as u64)
             }
             expr::Value::Int(i) if var.is_pointer => format!("{:#018x} ({})", i as u64, i),
-            expr::Value::Int(i) if self.print_pretty => format!("({}){}", var.ty.type_name(), i),
-            expr::Value::Int(i) => i.to_string(),
+            value if self.print_pretty => format!("({}){}", var.ty.type_name(), value),
+            value => value.to_string(),
         })
     }
 
@@ -313,14 +311,7 @@ impl Debugger {
                 Err(_) => "?".to_string(),
             },
             _ => match self.read_typed_value(&addr, ty) {
-                Ok(expr::Value::Float(f)) => {
-                    if self.print_pretty {
-                        format!("({}){}", ty.type_name(), f)
-                    } else {
-                        f.to_string()
-                    }
-                }
-                Ok(expr::Value::Int(v)) => {
+                Ok(v) => {
                     if self.print_pretty {
                         format!("({}){}", ty.type_name(), v)
                     } else {
@@ -607,6 +598,7 @@ impl Debugger {
         const DW_ATE_FLOAT: u8 = 0x04;
         const DW_ATE_SIGNED: u8 = 0x05;
         const DW_ATE_SIGNED_CHAR: u8 = 0x06;
+        const DW_ATE_UNSIGNED: u8 = 0x07;
 
         match ty {
             dwarf_info::TypeInfo::Base {
@@ -631,6 +623,9 @@ impl Debugger {
                 let mut buf = [0u8; 8];
                 buf[..size].copy_from_slice(&bytes);
                 let raw = u64::from_ne_bytes(buf);
+                if *encoding == DW_ATE_UNSIGNED && size == 8 {
+                    return Ok(expr::Value::UInt(raw));
+                }
                 let signed = matches!(*encoding, DW_ATE_SIGNED | DW_ATE_SIGNED_CHAR);
                 let value = if signed && size < 8 {
                     let shift = (8 - size) * 8;

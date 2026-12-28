@@ -759,3 +759,143 @@ fn elements_beyond_16_mib_can_be_read_and_written() {
     assert_contains(&out, "Process exited (code=0)");
     assert_not_contains(&out, "Error:");
 }
+
+/// `unsigned_target.c` の変数が初期化された位置で停止して `commands` を
+/// 実行する。
+fn at_unsigned_values(commands: &[&str]) -> String {
+    let target = build_example("unsigned_target", "unsigned_target.c", &[]);
+    let line = include_str!("../examples/unsigned_target.c")
+        .lines()
+        .position(|line| line.contains("/* inspect unsigned values */"))
+        .expect("inspection line should exist")
+        + 1;
+    let bp = format!("break unsigned_target.c:{line}");
+    let mut script = vec!["lang en", &bp, "run", "continue"];
+    script.extend_from_slice(commands);
+    script.push("quit");
+    run_script(&target, &[], &script)
+}
+
+/// TC-EXPR-21: 符号なし64ビット変数は、最上位ビットが立っていても負に
+/// ならずに表示される(構造体のメンバ・変数一覧・型名付き表示も同じ)。
+#[test]
+fn unsigned_64_bit_variables_are_displayed_without_a_sign() {
+    let out = at_unsigned_values(&[
+        "print big",
+        "print half",
+        "print negative",
+        "print rec",
+        "print rec.id",
+        "set small = 18446744073709551614",
+        "print small",
+        "show locals",
+        "set print pretty on",
+        "print big",
+    ]);
+
+    assert_contains(&out, "\nhalf = 9223372036854775808\n");
+    assert_contains(&out, "\nnegative = -1\n");
+    assert_contains(&out, "\nrec = {id = 18446744073709551615, delta = -2}\n");
+    assert_contains(&out, "\nrec.id = 18446744073709551615\n");
+    assert_contains(&out, "\nsmall = 18446744073709551614\n");
+    // `print` と `show locals` の両方。
+    assert_count(&out, "\nbig = 18446744073709551615\n", 2);
+    assert_contains(&out, "unsigned int)18446744073709551615");
+    assert_not_contains(&out, "Error:");
+}
+
+/// TC-EXPR-22: 符号なし64ビットを含む比較・演算は、C と同じく符号なしで
+/// 計算する。符号付きだけの演算は変わらない。
+#[test]
+fn unsigned_64_bit_operands_follow_c_comparison_and_arithmetic_rules() {
+    let cases = [
+        ("big > 1", "1"),
+        ("small < half", "1"),
+        ("big == negative", "1"),
+        ("negative < 1", "1"),
+        ("big / 2", "9223372036854775807"),
+        ("big % 10", "5"),
+        ("half >> 63", "1"),
+        ("negative >> 63", "-1"),
+        ("small - 6", "18446744073709551615"),
+        ("~small", "18446744073709551610"),
+        ("half | 1", "9223372036854775809"),
+        ("big + 1", "0"),
+    ];
+    let commands: Vec<String> = cases.iter().map(|(e, _)| format!("print {e}")).collect();
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    let out = at_unsigned_values(&commands);
+
+    for (expression, expected) in cases {
+        let line = out
+            .lines()
+            .find(|line| line.starts_with(&format!("{expression} = ")))
+            .unwrap_or_else(|| panic!("{expression} is missing\n{out}"));
+        assert!(line.ends_with(&format!(" ({expected})")), "{line}");
+    }
+    assert_not_contains(&out, "Error:");
+}
+
+/// TC-EXPR-23: 64ビットに収まる整数リテラルは読め、収まらないものは
+/// tdb を終了させずにエラーになる。
+#[test]
+fn integer_literals_cover_64_bits_and_larger_ones_are_rejected() {
+    let out = run_script(
+        &coverage_target(),
+        &[],
+        &[
+            "lang en",
+            "print 9223372036854775808",
+            "print 0xffffffffffffffff",
+            "print -9223372036854775808",
+            "print 18446744073709551616",
+            "print 0x10000000000000000",
+            "break main if 1 < 99999999999999999999",
+            "print 1 + 1",
+            "quit",
+        ],
+    );
+
+    assert_contains(&out, "(9223372036854775808)");
+    assert_contains(&out, "(18446744073709551615)");
+    assert_contains(&out, "(-9223372036854775808)");
+    assert_count(&out, "Error:", 3);
+    assert_count(&out, "does not fit in 64 bits", 3);
+    assert_contains(&out, "1 + 1 = 0x0000000000000002 (2)");
+}
+
+/// TC-EXPR-24: 符号なし64ビット変数を添字に使える。`i64` を超える値は、
+/// 負の添字とみなさずエラーにする。
+#[test]
+fn unsigned_64_bit_index_never_refers_to_a_preceding_element() {
+    let out = at_unsigned_values(&[
+        "print items[small - 4]",
+        "print items[big]",
+        "set items[big] = 99",
+        "print items",
+    ]);
+
+    assert_contains(&out, "items[small - 4] = 22");
+    assert_count(&out, "Error:", 2);
+    assert_count(&out, "Variable location or size is out of bounds", 2);
+    assert_contains(&out, "items = {11, 22}");
+}
+
+/// TC-EXPR-25: 条件付きブレークポイントでも符号なしで比較する。
+#[test]
+fn breakpoint_condition_compares_unsigned_64_bit_values() {
+    // ループの2周目に visits が 2^63 になる。符号付きで比較すると、
+    // 負とみなされて停止しない。
+    let out = at_unsigned_values(&[
+        "delete 1",
+        "break unsigned_target.c:18 if visits >= 9223372036854775808",
+        "continue",
+        "print visits",
+        "print i",
+    ]);
+
+    assert_count(&out, "Stopped at breakpoint:", 2);
+    assert_contains(&out, "visits = 9223372036854775808\n");
+    assert_contains(&out, "\ni = 1\n");
+    assert_not_contains(&out, "Error:");
+}

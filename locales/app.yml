@@ -157,6 +157,9 @@ expr.div_by_zero:
 expr.rem_by_zero:
   ja: "0 による剰余演算です"
   en: "Modulo by zero"
+expr.integer_out_of_range:
+  ja: "整数 '%{text}' は64ビットに収まりません"
+  en: "Integer '%{text}' does not fit in 64 bits"
 expr.empty:
   ja: "式が空です"
   en: "Expression is empty"

@@ -947,12 +947,14 @@ mod value_boundary_cases {
                 "print u16_max",
                 "print u32_max",
                 "print/x u64_max",
+                "print u64_max",
             ],
             &[
                 "u8_max = 255",
                 "u16_max = 65535\n",
                 "u32_max = 4294967295\n",
                 "u64_max = 0xffffffffffffffff\n",
+                "u64_max = 18446744073709551615\n",
             ],
         );
     }

@@ -63,7 +63,7 @@ ChainStep -> RawChainStep:
     ;
 %%
 
-use crate::expr::{BinOp, RawChainStep, RawExpr, UnOp};
+use crate::expr::{parse_integer, BinOp, RawChainStep, RawExpr, UnOp, Value};
 
 // `Debugger` への参照をパーサーのアクションへ渡す標準的な方法が不確実
 // なため、このパーサーは構文木 (`RawExpr`) を組み立てるだけに留め、実際の
@@ -86,13 +86,9 @@ fn reg_text(lexer: &dyn lrpar::NonStreamingLexer<lrlex::DefaultLexerTypes>, r: L
     lexeme_text(lexer, &r)[1..].to_string()
 }
 
-fn num_text(lexer: &dyn lrpar::NonStreamingLexer<lrlex::DefaultLexerTypes>, r: LexemeResult) -> i64 {
-    let s = lexeme_text(lexer, &r);
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        i64::from_str_radix(hex, 16).unwrap()
-    } else {
-        s.parse().unwrap()
-    }
+fn num_text(lexer: &dyn lrpar::NonStreamingLexer<lrlex::DefaultLexerTypes>, r: LexemeResult) -> Value {
+    // 64ビットに収まらないリテラルは `parse_to_ast` が事前に拒否している。
+    parse_integer(lexeme_text(lexer, &r)).unwrap()
 }
 
 fn float_text(lexer: &dyn lrpar::NonStreamingLexer<lrlex::DefaultLexerTypes>, r: LexemeResult) -> f64 {

@@ -302,6 +302,11 @@ fn handle_print(dbg: &mut Debugger, fmt: Option<&str>, rest: &[&str]) -> anyhow:
                 Some(h) if dbg.print_pretty() => println!("{} = ({}){}", text, h.type_name, f),
                 _ => println!("{} = {}", text, f),
             },
+            expr::PrintResult::Value(expr::Value::UInt(u), hint) => match hint {
+                Some(h) if dbg.print_pretty() => println!("{} = ({}){}", text, h.type_name, u),
+                Some(_) => println!("{} = {}", text, u),
+                None => println!("{} = {:#018x} ({})", text, u, u),
+            },
             expr::PrintResult::Value(expr::Value::Int(i), hint) => match hint {
                 Some(h) if dbg.print_pretty() && h.is_pointer => {
                     println!("{} = ({}){:#x}", text, h.type_name, i as u64)
