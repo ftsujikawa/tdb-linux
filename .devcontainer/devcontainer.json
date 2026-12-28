@@ -1,0 +1,28 @@
+{
+  "name": "Project Dev Container",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+  "remoteEnv": {
+    "OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}",
+    "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "openai.chatgpt", 
+        "anthropic.claude-code", 
+        "esbenp.prettier-vscode", 
+        "dbaeumer.vscode-eslint",
+        "swellaby.rust-pack",
+        "ms-vscode.cpptools-extension-pack"
+      ]
+    }
+  },
+  "postCreateCommand": "codex --version && claude --version",
+  "features": {
+    "ghcr.io/devcontainers/features/rust:1": {},
+    "ghcr.io/devcontainer-community/devcontainer-features/collection-c-cpp:1": {}
+  }
+}
