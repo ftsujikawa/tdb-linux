@@ -29,11 +29,7 @@ impl ElfInfo {
             if !sym.is_function() || sym.st_value == 0 {
                 continue;
             }
-            let name = elf
-                .strtab
-                .get_at(sym.st_name)
-                .unwrap_or("")
-                .to_string();
+            let name = elf.strtab.get_at(sym.st_name).unwrap_or("").to_string();
             if name.is_empty() {
                 continue;
             }
@@ -48,11 +44,7 @@ impl ElfInfo {
             if !sym.is_function() || sym.st_value == 0 {
                 continue;
             }
-            let name = elf
-                .dynstrtab
-                .get_at(sym.st_name)
-                .unwrap_or("")
-                .to_string();
+            let name = elf.dynstrtab.get_at(sym.st_name).unwrap_or("").to_string();
             if name.is_empty() {
                 continue;
             }

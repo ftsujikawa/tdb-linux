@@ -4,66 +4,53 @@
 
 ## 概要
 
-`tdb` は、Rust と `ptrace(2)` で書かれた GDB 風のコマンドライン C デバッガ。対応環境は Linux/x86_64 のみ。コメント・ドキュメント・コミットメッセージ・UI の既定言語は日本語。
+`tdb` は Rust 2021 + `ptrace(2)` で実装した、Linux/x86_64 向け C プログラム用の対話型デバッガです（GDB 風の `(tdb)` プロンプト）。ELF シンボルと DWARF を使い、ブレークポイント（条件付き含む）、ハードウェアウォッチポイント、`step`/`next`、変数・構造体・配列の `print`/`set`、マルチスレッド/`fork` 追跡、メモリリーク追跡、日本語/英語表示に対応します。コマンド仕様は `README.md`、設計・要件・テストは `docs/` が正です。
 
-## コマンド
+## よく使うコマンド
 
 ```sh
-cargo build                                  # expr.y の「Unused token UMINUS」警告は既知で、無視してよい
-cargo run -- examples/hello [引数...]         # 対象プログラムをデバッグする
-cargo test                                   # 全テスト(結合テストのみ。単体テストは無い)
-cargo test --test expr_tests                 # 1ファイル分のテスト
-cargo test --test expr_tests set_register_value   # 1テストのみ
-cargo clippy --all-targets                   # 既存の警告あり
+cargo build                     # 開発ビルド（build.rs が式パーサー/コマンドレキサーを生成）
+cargo build --release           # target/release/tdb
+cargo run -- examples/hello     # 起動（対象への引数はパスの後ろ）
+gcc -g -O0 -o examples/hello examples/hello.c   # 手動確認用サンプル
+
+cargo fmt --check
+env -u LC_ALL cargo test --locked -- --test-threads=1   # CI と同じ実行方法
+cargo test --test bp_tests                              # テストファイル単位
+cargo test --test location_tests error_cases            # 名前で絞り込み
+cargo llvm-cov --all-targets                            # カバレッジ（cargo-llvm-cov は別途 install）
 ```
 
-コードは rustfmt で整形されていない。`cargo fmt` を実行するとソースの大半が書き換わる。
-
-### テストが使うサンプルバイナリ
-
-テストは `examples/*.c` を `gcc` でコンパイルしたバイナリをデバッグ対象にする。バイナリは git 管理外で、無いかソースより古い場合にテスト用ヘルパーが自動でビルドする。
-
-DWARF にはビルド時の絶対パスが入るため、別の場所でビルドしたバイナリが残っていると、ソース行(`target.c:19` 等)を期待するテストが失敗する。その場合は `examples/` のバイナリを削除して再実行すれば、ビルドし直される。
+- CI（`.github/workflows/test.yml`）は Rust 1.100.0、`ubuntu-24.04`、`push` 時に上記のテストコマンドを実行します。
+- テストには GCC と `ptrace` の許可が必要です。`location_tests` は `nm` と `readelf` も使います。
+- `expr.y` の `UMINUS` 未使用トークン警告は既知の警告です（`build.rs` 参照）。
 
 ## アーキテクチャ
 
-`repl.rs` の `dispatch` が各コマンドを解釈し、`Debugger` (`debugger.rs`) のメソッドを呼ぶ。セッションの全状態とロジックのほぼすべては `Debugger` にある。他のモジュールは補助的な役割で、`elf_info.rs`(シンボル)、`dwarf_info.rs`(行番号・変数・型)、`registers.rs`、`disasm.rs`、`breakpoint.rs`(int3 の書き込み)、`leak.rs`(リーク追跡の状態のみ。フックは `debugger.rs` 側)がある。
+処理の流れ: `main.rs`（ロケール判定・`Debugger::new`・SIGINT 転送）→ `repl.rs::run_repl`/`dispatch`（コマンド解釈）→ `Debugger` のメソッド。
 
-### アドレス
+- `src/debugger.rs`: `Debugger` 構造体の状態と初期化のみ。`impl Debugger` は責務ごとに `src/debugger/` へ分割されています。
+  - `process.rs`（起動・待機・スレッド/fork 管理・kill）、`execution.rs`（continue/step/next/stepi/nexti/up）、`breakpoints.rs`（ブレークポイント・ウォッチポイント）、`inspection.rs`（変数/メモリ/レジスタ/ソース/スタック表示と代入）、`locations.rs`（DWARF 場所式評価・CFI による CFA 解決）、`leak_tracking.rs`（malloc/free フック）。
+- `dwarf_info.rs`（gimli で行番号・関数・変数・型・CFI を解析）、`elf_info.rs`（goblin で `STT_FUNC` シンボル）、`disasm.rs`（iced-x86）、`registers.rs`（ptrace レジスタ入出力、x87/SSE 変換）、`breakpoint.rs`（`int3` パッチ）、`leak.rs`（リーク追跡の状態）。
+- 式評価: `src/expr.l` + `src/expr.y`（grmtools）→ 構文木 `RawExpr` → `expr.rs::eval_ast` で評価します。パーサーのアクションでは評価しません。エラー回復は `RecoveryKind::None` で無効にしているため、構文エラーは修復せずにそのまま報告します（`build.rs` のコメント参照）。
+- コマンド行の分割は `src/command.l`（文法なしのレキサー）で行い、各コマンドの引数は `repl.rs` の Rust コードで解釈します。構文を変えるときは `.l`/`.y` を編集してください。生成コードは `target/` 内にあり、コミットしません。
 
-ELF/DWARF のデータはリンク時アドレス、`breakpoints`・レジスタ・メモリは実行時アドレスを使う。変換には `load_bias` (`runtime_addr()`) を使う。PIE では `load_bias` が0以外になる。`run` 前に関数名で指定されたブレークポイントは `pending_breaks` で解決を待つ。
+## 実装上の約束事
 
-### 2系統の待機処理
+- **エラー処理**: `Debugger` の API は `anyhow::Result` を返します。`repl.rs::dispatch` がエラーを表示して REPL を続行するので、1つのコマンドの失敗でセッションを終了させないでください。異常系でパニックさせないことがテストの合格条件です。ベストエフォートで許容する ptrace 失敗（フォーカス外のスレッドへの `PTRACE_POKEUSER` など）は、`let _ = ...` で明示的に無視します。
+- **i18n**: ユーザー向けメッセージはすべて `t!("キー", 名前 = 値)` で出力し、`locales/app.yml`（`_version: 2`）の `ja` と `en` の両方を更新してください。関数名・変数名・レジスタ名や `on`/`off` などの構文は翻訳しません。コマンドを追加・変更した場合は `help` の訳文も更新してください。
+- **スレッドモデル**: all-stop ではありません。フォーカス中のスレッド（`current_tid`）だけが停止し、それ以外は動き続けます。ウォッチポイント（DR0–DR7）はスレッドごとの状態なので、全スレッドと新しく検出したスレッド/プロセスに反映します。`int3` はプロセスごとのメモリパッチです。
+- **既知の前提**: `backtrace`/`up` は `rbp` チェインが前提です。ウォッチポイントは書き込み監視のみで最大4個です。ASLR は無効にし、PIE のバイアスは `AT_ENTRY` から求めます。既知の制限は `README.md` と `docs/テスト仕様書.md` の10章にまとまっています。制限を解消した場合は文書も更新してください。
 
-- `cont`/`stepi` は `wait_and_report` を通る。全スレッドを対象に待機し (`waitpid(None, __WALL)`)、新規スレッドと fork された子プロセスの登録、`lock` の反映、停止したスレッドへのフォーカス切り替えを行う。
-- `step`/`next` は `single_step_raw` + `classify_wait` を使う。フォーカス中のスレッドだけを待ち、新規スレッドは検出しない。
+## テストの書き方
 
-停止時の処理を変更する場合は、通常その両方に手を入れる必要がある。
+- 統合テストは `tests/*_tests.rs`（カテゴリ別: bp/wp/exec/thread/view/expr/leak/i18n_misc/location/elf）にあります。`#[path = "support/mod.rs"] mod support;` でヘルパーを読み込み、`build_example(...)`/`target_hello()` などで `examples/*.c` を `target/test-fixtures/` にビルドします。そのうえで `run_script(&target, &args, &[コマンド...])` や `Session`（`send`/`wait_for`/`sync`/`interrupt`/`finish`）で tdb を子プロセスとして操作し、出力を検証します。
+- `Session` は `LC_ALL` を引き継がず、既定では日本語で起動します。そのため、多くのテストは日本語メッセージで `assert_contains` しています。メッセージを変更すると既存テストが壊れることがあります。
+- テスト名には検証する動作が分かる名前を付けてください（例: `duplicate_breakpoint_at_same_address_is_rejected`）。仕様書に対応するテストには `/// TC-BP-01: ...` のようにテストケース ID を書きます。要件（`docs/要件定義書.md` の REQ-ID）とテストケース（`docs/テスト仕様書.md` の TC-ID）は対応付けられているので、機能を追加したら両方の文書を更新してください。
+- コマンドを変更したら、正常系と関連するエラー系の両方をテストしてください。アドレスや pid など環境に依存する値を完全一致で検証しないでください。
 
-### スレッドとプロセス
+## 注意点
 
-- `pid()` が返すのはプロセス ID ではなく、**フォーカス中のスレッド**の tid (`current_tid`)。メインプロセスは `self.pid`。
-- all-stop 方式ではなく、フォーカス外のスレッドは動き続ける。そのためフォーカス外への ptrace 呼び出しは失敗することがあり、その失敗は意図的に無視している。
-- ブレークポイントはメモリの書き換えなので、`processes`(メインと fork された子プロセス)の要素ごとに設置する。ウォッチポイントはデバッグレジスタ(DR0-DR3、最大4つ)なので、`threads` の要素ごとに設置する。
-
-### ブレークポイント
-
-- int3 で停止したら `rip` を1つ戻し、再開前に元のバイトへ戻して1命令だけ実行する必要がある(`step_over_current_breakpoint`。他スレッド用は `release_held_thread`)。この1命令の実行でウォッチポイントが発火することもある。
-- `breakpoints`(アドレスがキー)には、`nexti`/`up`/`next` やリーク追跡が内部で使う一時ブレークポイントも入る。ユーザーが設置したものは `bp_ids` にあるものだけ。ウォッチポイント (`wp_ids`) も同じ通し番号を使う。
-- `skip_target` は、`nexti`/`up` が停止を待っているアドレスで、リーク追跡が勝手に実行を再開するのを防ぐ。
-
-### 式 (`print`/`set`/`watch`/`x`)
-
-`build.rs` が `expr.l`/`expr.y` から字句解析器と構文解析器を生成する (grmtools)。パーサーのアクションは構文木 `RawExpr` を組み立てるだけで、評価は `expr.rs` の `eval_ast` が `Debugger` を参照して行う。パーサーのエラー回復は意図的に無効にしている。回復時に挿入されるトークンは中身が空で、アクションがパニックするため。`command.l` はコマンド行を単語に分割するだけ。
-
-### 変数の位置
-
-`DW_OP_call_frame_cfa` は CFI を読まずに `rbp+16` で近似し、`backtrace`/`up` は rbp チェインを辿る。そのため、対象プログラムにはフレームポインタが必要 (`-O0`)。
-
-## 規約
-
-- ユーザー向けの文言は `t!("キー", ...)` を通し、`locales/app.yml` に `ja` と `en` の両方を定義する。識別子とコマンド構文は翻訳しない。`help` の本文も同じファイルにある。
-- コマンドのエラーは `anyhow::Result` で返し、REPL が表示する。エラーが起きても REPL は継続させる。
-- テストは `tests/support/mod.rs` の `Session`/`run_script` で実際のバイナリを動かす。既定で `LANG=ja_JP.UTF-8` なので、日本語の出力に対して検証する。前の出力を見て次のコマンドを決める場合は `Session::sync()` を使う。アドレス・pid・スレッドの順序の具体的な値は検証しない。
-- 各テストファイルは `docs/テスト仕様書.md` の1つまたは複数の章に対応する(`TC-*` のテストケース。`docs/要件定義書.md` の `REQ-*` に紐づく)。
-- 動作の詳細は `README.md`(設計の理由は「実装の要点」、制限は「既知の制限」)と `docs/`(設計は `基本設計書.md`、処理手順は `詳細処理手順書.md`)にある。不可解な動作をバグと判断する前に確認し、動作を変えたら更新すること。
+- `examples/` でビルドしたバイナリは git 管理外です（`.gitignore` 参照）。テストは `target/test-fixtures/` に別途ビルドするので、`examples/` のバイナリは使いません。
+- CLI の動作を変えたら `README.md` のコマンド一覧と説明も更新してください。
+- コミットの件名は日本語で、変更したコマンドや動作を具体的に書きます（例: 「条件付きブレークポイントとDWARF変数評価を拡張」）。1コミットにつき目的は1つにしてください。

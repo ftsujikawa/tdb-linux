@@ -34,34 +34,54 @@ pub fn tdb_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tdb")
 }
 
-/// `examples/<src_name>` を任意の gcc 引数でコンパイルし `examples/<bin_name>`
-/// を生成する。ソースより新しいバイナリが既にあれば再利用する。
+/// `examples/<src_name>` を任意の gcc 引数でコンパイルしてテスト用の
+/// バイナリを生成する。ソースより新しいバイナリが既にあれば再利用する。
 ///
-/// 複数のテストバイナリ (`tests/*.rs` はそれぞれ独立したプロセスとして
-/// ビルド・実行される) や、同じテストバイナリ内の複数スレッドから並行に
-/// 呼ばれるため、ファイルロックで「判定〜ビルド」を直列化し、必ず1回だけ
-/// ビルドする。重複してビルドすると、他のテストがデバッグ中のバイナリを
-/// `rename` で差し替えてしまい、`/proc/<pid>/maps` のパスが一致しなくなって
-/// tdb がロードアドレスを検出できなくなる。
+/// 出力先ごとにロックを取り、並行するテスト間で更新確認とビルドを直列化する。
+/// GCC の出力は一時ファイルから `rename` して公開する。
 pub fn build_example_custom(bin_name: &str, src_name: &str, gcc_args: &[&str]) -> PathBuf {
-    let dir = examples_dir();
-    let src = dir.join(src_name);
+    let src = examples_dir().join(src_name);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-fixtures");
+    fs::create_dir_all(&dir).expect("failed to create test fixture directory");
+    build_if_stale(&dir, bin_name, &src, |tmp| {
+        Command::new("gcc")
+            .arg("-o")
+            .arg(tmp)
+            .arg(&src)
+            .args(gcc_args)
+            .status()
+    })
+}
+
+pub fn build_if_stale(
+    dir: &Path,
+    bin_name: &str,
+    src: &Path,
+    compile: impl FnOnce(&Path) -> std::io::Result<std::process::ExitStatus>,
+) -> PathBuf {
     let out = dir.join(bin_name);
-    // スコープを抜けてファイルが閉じられると解放される。
-    let lock_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("build_examples.lock");
-    let lock = fs::File::create(&lock_path).expect("failed to create build lock file");
-    lock.lock().expect("failed to lock build lock file");
-    let up_to_date = match (fs::metadata(&src), fs::metadata(&out)) {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!(".{bin_name}.build.lock")))
+        .unwrap_or_else(|e| panic!("failed to open build lock for {bin_name}: {e}"));
+    lock.lock()
+        .unwrap_or_else(|e| panic!("failed to acquire build lock for {bin_name}: {e}"));
+    let up_to_date = match (fs::metadata(src), fs::metadata(&out)) {
         (Ok(s), Ok(o)) => o.modified().unwrap() >= s.modified().unwrap(),
         _ => false,
     };
     if !up_to_date {
-        let tmp = dir.join(format!(".{}.tmp.{}", bin_name, std::process::id()));
-        let mut cmd = Command::new("gcc");
-        cmd.arg("-o").arg(&tmp).arg(&src);
-        cmd.args(gcc_args);
-        let status = cmd.status().unwrap_or_else(|e| panic!("failed to invoke gcc: {e}"));
-        assert!(status.success(), "gcc failed to build {bin_name} from {src_name}");
+        static BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let build_id = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{bin_name}.tmp.{}.{build_id}", std::process::id()));
+        let status = compile(&tmp).unwrap_or_else(|e| panic!("failed to invoke gcc: {e}"));
+        assert!(
+            status.success(),
+            "gcc failed to build {bin_name} from {}",
+            src.display()
+        );
         fs::rename(&tmp, &out).unwrap_or_else(|e| panic!("failed to install {bin_name}: {e}"));
     }
     out
@@ -72,6 +92,19 @@ pub fn build_example(bin_name: &str, src_name: &str, extra_gcc_args: &[&str]) ->
     let mut args = vec!["-g", "-O0"];
     args.extend_from_slice(extra_gcc_args);
     build_example_custom(bin_name, src_name, &args)
+}
+
+pub fn coverage_target() -> PathBuf {
+    build_example("coverage_target", "coverage_target.c", &["-no-pie"])
+}
+
+pub fn coverage_target_breakpoint(marker: &str) -> String {
+    let line = include_str!("../../examples/coverage_target.c")
+        .lines()
+        .position(|line| line.contains(marker))
+        .unwrap_or_else(|| panic!("missing breakpoint marker {marker:?}"))
+        + 1;
+    format!("break coverage_target.c:{line}")
 }
 
 pub fn target_hello() -> PathBuf {
@@ -110,6 +143,19 @@ fn pump(mut reader: impl Read + Send + 'static, buf: Arc<Mutex<Vec<u8>>>) {
     }
 }
 
+/// パイプ経由ではプロンプトとコマンド出力が同じ行に並ぶため、
+/// 行頭のプロンプトだけを除去する。ソースや値の中の文字列は保持する。
+pub fn strip_repl_prompts(output: &str) -> String {
+    let mut normalized = String::with_capacity(output.len());
+    for mut line in output.split_inclusive('\n') {
+        while let Some(rest) = line.strip_prefix("(tdb) ") {
+            line = rest;
+        }
+        normalized.push_str(line);
+    }
+    normalized
+}
+
 /// tdb の対話セッション1本を表す。`send` でコマンドを流し込み、
 /// `finish` で標準入力を閉じて終了を待ち、出力をまとめて回収する。
 /// 標準出力・標準エラー出力はバックグラウンドスレッドで随時読み取って
@@ -128,16 +174,12 @@ impl Session {
         Self::spawn_with_env(target, args, &[])
     }
 
-    /// `envs` に `LANG`/`LC_ALL` を含めない限り、`LANG=ja_JP.UTF-8` を
-    /// 既定にする(テスト実行環境のロケールに依存せず、日本語表示を
-    /// 前提にしたアサーションを安定させるため)。
+    /// 親の `LC_ALL` を引き継がず、明示指定がなければ日本語で起動する。
     pub fn spawn_with_env(target: &Path, args: &[&str], envs: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(tdb_bin());
         cmd.arg(target);
         cmd.args(args);
-        if !envs.iter().any(|(k, _)| *k == "LANG" || *k == "LC_ALL") {
-            cmd.env("LANG", "ja_JP.UTF-8");
-        }
+        cmd.env_remove("LC_ALL").env("LANG", "ja_JP.UTF-8");
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -145,7 +187,9 @@ impl Session {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().unwrap_or_else(|e| panic!("failed to spawn tdb: {e}"));
+        let mut child = cmd
+            .spawn()
+            .unwrap_or_else(|e| panic!("failed to spawn tdb: {e}"));
         let stdin = child.stdin.take().expect("tdb stdin should be piped");
         let stdout = child.stdout.take().expect("tdb stdout should be piped");
         let stderr = child.stderr.take().expect("tdb stderr should be piped");
@@ -170,7 +214,12 @@ impl Session {
             }
         });
 
-        Session { child, stdin: Some(stdin), out_buf, done }
+        Session {
+            child,
+            stdin: Some(stdin),
+            out_buf,
+            done,
+        }
     }
 
     pub fn pid(&self) -> i32 {
@@ -203,9 +252,10 @@ impl Session {
         self
     }
 
-    /// これまでに届いた標準出力・標準エラー出力を返す(非ブロッキング)。
+    /// これまでに届いた標準出力・標準エラー出力から、行頭の REPL
+    /// プロンプトを除いて返す(非ブロッキング)。生のバッファは変更しない。
     pub fn output_so_far(&self) -> String {
-        String::from_utf8_lossy(&self.out_buf.lock().unwrap()).into_owned()
+        strip_repl_prompts(&String::from_utf8_lossy(&self.out_buf.lock().unwrap()))
     }
 
     /// `pattern` を含む出力が届くまでポーリングして待つ。タイムアウトすれば

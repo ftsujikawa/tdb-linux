@@ -1,4 +1,6 @@
-use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, Mnemonic, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, Mnemonic, Register,
+};
 
 /// addr から始まるバイト列を count 命令分だけ逆アセンブルし、
 /// "0x<addr>: <bytes>  <mnemonic>" 形式の文字列にして返す。
@@ -16,9 +18,17 @@ pub fn disassemble(bytes: &[u8], addr: u64, count: usize) -> Vec<String> {
 
         let start = (instr.ip() - addr) as usize;
         let len = instr.len();
-        let raw: Vec<String> = bytes[start..start + len].iter().map(|b| format!("{:02x}", b)).collect();
+        let raw: Vec<String> = bytes[start..start + len]
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
 
-        out.push(format!("{:#018x}:  {:<24}  {}", instr.ip(), raw.join(" "), output));
+        out.push(format!(
+            "{:#018x}:  {:<24}  {}",
+            instr.ip(),
+            raw.join(" "),
+            output
+        ));
     }
     out
 }

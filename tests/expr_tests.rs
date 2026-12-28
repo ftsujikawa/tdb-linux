@@ -164,7 +164,10 @@ fn print_array_variable_is_formatted() {
     let mut session = spawn_in_main_after_add_call();
     session.send(&["print sa"]);
     let out = session.sync();
-    assert_contains(&out, "sa = {{a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}}");
+    assert_contains(
+        &out,
+        "sa = {{a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}}",
+    );
 
     session.send(&["quit"]);
     session.finish();
@@ -276,7 +279,10 @@ fn set_print_elements_limits_array_output() {
 
     session.send(&["set print elements unlimited", "print sa"]);
     let out2 = session.sync();
-    assert_contains(&out2, "sa = {{a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}}");
+    assert_contains(
+        &out2,
+        "sa = {{a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}, {a = 0, b = 0, c = 0}}",
+    );
 
     session.send(&["quit"]);
     session.finish();
@@ -318,10 +324,345 @@ fn examine_memory_dumps_hex_bytes() {
     let mut session = spawn_in_main_after_add_call();
     session.send(&["x/8 $rsp"]);
     let out = session.sync();
-    let dump_line = out.lines().find(|l| l.trim_start().starts_with("0x") && l.contains(':')).unwrap();
-    let hex_bytes = dump_line.split(':').nth(1).unwrap().split_whitespace().count();
-    assert_eq!(hex_bytes, 8, "expected 8 hex bytes in dump line: {dump_line}");
+    let dump_line = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("0x") && l.contains(':'))
+        .unwrap();
+    let hex_bytes = dump_line
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .count();
+    assert_eq!(
+        hex_bytes, 8,
+        "expected 8 hex bytes in dump line: {dump_line}"
+    );
 
     session.send(&["quit"]);
     session.finish();
+}
+
+fn coverage_target_stop() -> String {
+    coverage_target_breakpoint("inspect initialized locals here")
+}
+
+#[test]
+fn string_print_stops_at_nul_or_the_configured_byte_limit() {
+    let out = run_script(
+        &coverage_target(),
+        &[],
+        &[
+            &coverage_target_stop(),
+            "run",
+            "continue",
+            "print/s text",
+            "set print elements 9",
+            "print /s text",
+            "set print elements 0",
+            "print/s text",
+            "set print elements unlimited",
+            "show print",
+            "p/s text",
+            "quit",
+        ],
+    );
+    assert_count(&out, "text = \"coverage-test\"", 2);
+    assert_contains(&out, "text = \"coverage-...\"");
+    assert_contains(&out, "text = \"...\"");
+    assert_contains(&out, "print elements: unlimited");
+    assert_not_contains(&out, "エラー:");
+}
+
+#[test]
+fn floating_point_locals_can_be_read_and_written_at_both_widths() {
+    let out = run_script(
+        &coverage_target(),
+        &[],
+        &[
+            &coverage_target_stop(),
+            "run",
+            "continue",
+            "print fraction",
+            "print single",
+            "set fraction = 2.5",
+            "set single = -1.25",
+            "set print pretty on",
+            "print fraction",
+            "print single",
+            "print &fraction",
+            "quit",
+        ],
+    );
+    for expected in [
+        "fraction = 1.25",
+        "single = -2.5",
+        "fraction = (double)2.5",
+        "single = (float)-1.25",
+        "&fraction = (double *)0x",
+    ] {
+        assert_contains(&out, expected);
+    }
+    assert_not_contains(&out, "エラー:");
+}
+
+#[test]
+fn multidimensional_array_read_and_write_preserve_other_elements() {
+    let out = run_script(
+        &coverage_target(),
+        &[],
+        &[
+            &coverage_target_stop(),
+            "run",
+            "continue",
+            "print matrix[1][0]",
+            "set matrix[1][0] = 7",
+            "print matrix[1][0]",
+            "print matrix[1][1]",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "matrix[1][0] = 3");
+    assert_contains(&out, "matrix[1][0] = 7");
+    assert_contains(&out, "matrix[1][1] = 4");
+    assert_not_contains(&out, "エラー:");
+}
+
+#[test]
+fn byte_write_and_literal_address_dump_preserve_the_adjacent_byte() {
+    let target = coverage_target();
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&[
+        &coverage_target_stop(),
+        "run",
+        "continue",
+        "set *(&message) = 65",
+        "print/x &message",
+    ]);
+    let out = session.sync();
+    let address = out
+        .lines()
+        .find_map(|line| line.strip_prefix("&message = "))
+        .unwrap_or_else(|| panic!("missing message address\n{out}"));
+    let command = format!("x /2 {address}");
+    session.send(&[&command, "print/s text", "quit"]);
+    let out = session.finish();
+    assert_contains(&out, ": 41 6f");
+    assert_contains(&out, "text = \"Aoverage-test\"");
+    assert_not_contains(&out, "エラー:");
+}
+
+#[test]
+fn print_formats_reject_unsupported_values_and_keep_the_session_usable() {
+    let out = run_script(
+        &coverage_target(),
+        &[],
+        &[
+            "lang en",
+            &coverage_target_stop(),
+            "run",
+            "continue",
+            "print/d 15",
+            "p/i -15",
+            "print/o 0",
+            "print/c 1",
+            "print/x matrix",
+            "print/z 1",
+            "print/d 42",
+            "quit",
+        ],
+    );
+    for expected in ["15 = 15", "-15 = -15", "0 = 0", "1 = 1 '\\x01'", "42 = 42"] {
+        assert_contains(&out, expected);
+    }
+    assert_count(&out, "Error:", 2);
+}
+
+#[test]
+fn variable_lists_show_global_struct_members_and_typed_locals() {
+    let out = run_script(
+        &coverage_target(),
+        &[],
+        &[
+            &coverage_target_stop(),
+            "run",
+            "continue",
+            "show globals",
+            "show locals",
+            "set print pretty on",
+            "show globals",
+            "show locals",
+            "print matrix",
+            "quit",
+        ],
+    );
+    for expected in [
+        "global_value = 17",
+        "global_sample = {reading = 1.5, value = 0x",
+        "fraction = 1.25",
+        "global_value = (int)17",
+        "reading = (double)1.5",
+        "value = (int *)0x",
+        "fraction = (double)1.25",
+        "text = (char *)0x",
+        "matrix = (int[",
+    ] {
+        assert_contains(&out, expected);
+    }
+    assert_not_contains(&out, "エラー:");
+}
+
+#[test]
+fn compound_expressions_read_variables_and_pointer_indexing_after_assignment() {
+    let target = target_struct();
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "break target.c:30",
+            "run",
+            "continue",
+            "set sa_ptr[1].a = 42",
+            "print/d sa[1].a + x",
+            "set sa_ptr = &ts",
+            "set ts.a = 7",
+            "print/d sa_ptr[0].a + y",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "sa[1].a + x = 52");
+    assert_contains(&out, "sa_ptr[0].a + y = 27");
+    assert_not_contains(&out, "エラー:");
+}
+
+#[test]
+fn invalid_member_index_and_aggregate_assignment_leave_locals_unchanged() {
+    let out = run_script(
+        &target_struct(),
+        &[],
+        &[
+            "lang en",
+            "break target.c:30",
+            "run",
+            "continue",
+            "print x.bad",
+            "print ts.missing",
+            "print x[0]",
+            "set ts=1",
+            "print x",
+            "print ts",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "neither a struct nor a pointer");
+    assert_contains(&out, "Member 'missing' not found");
+    assert_contains(&out, "neither an array nor a pointer");
+    assert_contains(&out, "Writing to this type is not supported");
+    assert_contains(&out, "x = 10");
+    assert_contains(&out, "ts = {a = 0, b = 0, c = 0}");
+    assert_count(&out, "Error:", 4);
+}
+
+#[test]
+fn arithmetic_operators_evaluate_integer_and_mixed_float_operands() {
+    let out = run_script(
+        &target_hello(),
+        &[],
+        &[
+            "print/d +7 / 2",
+            "print/d 7 % 3",
+            "print/d ~0",
+            "print/d 6 & 3",
+            "print/d 6 ^ 3",
+            "print/d -8 >> 2",
+            "print 1.5 + 2",
+            "print 3 - 1.5",
+            "print 1.5 * 3",
+            "print 5 / 2.0",
+            "print 5.5 % 2",
+            "print/d 3.75",
+            "quit",
+        ],
+    );
+
+    for expected in [
+        "+7 / 2 = 3",
+        "7 % 3 = 1",
+        "~0 = -1",
+        "6 & 3 = 2",
+        "6 ^ 3 = 5",
+        "-8 >> 2 = -2",
+        "1.5 + 2 = 3.5",
+        "3 - 1.5 = 1.5",
+        "1.5 * 3 = 4.5",
+        "5 / 2.0 = 2.5",
+        "5.5 % 2 = 1.5",
+        "3.75 = 3\n",
+    ] {
+        assert_contains(&out, expected);
+    }
+    assert_not_contains(&out, "エラー:");
+}
+
+#[test]
+fn invalid_arithmetic_reports_errors_and_allows_the_next_expression() {
+    let out = run_script(
+        &target_hello(),
+        &[],
+        &[
+            "lang en",
+            "print 7 / 0",
+            "print 7 % 0",
+            "print 1 & 2.5",
+            "print/d 2 + 3",
+            "quit",
+        ],
+    );
+
+    assert_contains(&out, "Division by zero");
+    assert_contains(&out, "Modulo by zero");
+    assert_contains(
+        &out,
+        "Operator '&' cannot be used with floating-point numbers",
+    );
+    assert_count(&out, "Error:", 3);
+    assert_contains(&out, "2 + 3 = 5");
+}
+
+#[test]
+fn comparisons_and_logical_operators_follow_c_precedence_and_short_circuit() {
+    let target = target_hello();
+    let expressions = [
+        ("2 == 2", 1),
+        ("2 != 2", 0),
+        ("1 < 2", 1),
+        ("2 <= 2", 1),
+        ("3 > 2", 1),
+        ("3 >= 4", 0),
+        ("!0", 1),
+        ("!0.5", 0),
+        ("0.5 && 2", 1),
+        ("0 || -2", 1),
+        ("1 || missing", 1),
+        ("0 && (1 / 0)", 0),
+        ("1 || *0", 1),
+        ("1 || 0 && 0", 1),
+        ("1 + 2 < 4 == 1", 1),
+        ("2 & 1 == 0", 0),
+        ("9007199254740993 == 9007199254740992", 0),
+        ("1 < 1.5", 1),
+        ("-2 < -1", 1),
+        ("1 << 2 >= 4", 1),
+    ];
+    let commands: Vec<String> = expressions
+        .iter()
+        .map(|(expr, _)| format!("print {expr}"))
+        .chain(std::iter::once("quit".into()))
+        .collect();
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    let out = run_script(&target, &[], &commands);
+    for (expr, expected) in expressions {
+        assert_contains(&out, &format!("{expr} = 0x{expected:016x} ({expected})"));
+    }
+    assert_not_contains(&out, "エラー:");
 }

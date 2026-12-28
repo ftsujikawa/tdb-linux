@@ -11,7 +11,18 @@ use support::*;
 #[test]
 fn watch_local_variable_triggers_on_write() {
     let target = target_struct();
-    let out = run_script(&target, &[], &["break add", "run", "continue", "watch c", "continue", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "break add",
+            "run",
+            "continue",
+            "watch c",
+            "continue",
+            "quit",
+        ],
+    );
 
     assert_contains(&out, "ウォッチポイント 2 を c (0x");
     assert_contains(&out, "新値 = 0x1e"); // c = a + b = 10 + 20 = 30 = 0x1e
@@ -51,7 +62,11 @@ fn watch_rejects_fifth_watchpoint() {
         ],
     );
 
-    assert_count(&out, "ウォッチポイント", 4 /* 設定成功メッセージ */ + 1 /* info watchpoints ヘッダは別文言 */);
+    assert_count(
+        &out,
+        "ウォッチポイント",
+        4 /* 設定成功メッセージ */ + 1, /* info watchpoints ヘッダは別文言 */
+    );
     assert_contains(&out, "エラー:");
 }
 
@@ -59,7 +74,18 @@ fn watch_rejects_fifth_watchpoint() {
 #[test]
 fn info_watchpoints_lists_configured_entries() {
     let target = target_struct();
-    let out = run_script(&target, &[], &["break add", "run", "continue", "watch c", "info watchpoints", "quit"]);
+    let out = run_script(
+        &target,
+        &[],
+        &[
+            "break add",
+            "run",
+            "continue",
+            "watch c",
+            "info watchpoints",
+            "quit",
+        ],
+    );
 
     assert_contains(&out, "2: c (0x");
     assert_contains(&out, "バイト)");
@@ -73,10 +99,43 @@ fn watch_triggers_across_multiple_threads() {
     let out = run_script(
         &target,
         &[],
-        &["break worker", "run", "continue", "watch counter", "continue", "continue", "continue", "quit"],
+        &[
+            "break worker",
+            "run",
+            "continue",
+            "watch counter",
+            "continue",
+            "continue",
+            "continue",
+            "quit",
+        ],
     );
 
     assert_contains(&out, "ウォッチポイント 2 を counter");
     assert_contains(&out, "旧値");
     assert_contains(&out, "新値");
+}
+
+#[test]
+fn address_watchpoints_default_to_eight_bytes_and_validate_explicit_lengths() {
+    let out = run_script(
+        &target_hello(),
+        &[],
+        &[
+            "lang en",
+            "run",
+            "watch *$rsp nope",
+            "watch *$rsp 3",
+            "watch *$rsp",
+            "info watchpoints",
+            "delete 1",
+            "info watchpoints",
+            "quit",
+        ],
+    );
+    assert_count(&out, "Error:", 2);
+    assert_contains(&out, "Watchpoint 1 set at");
+    assert_contains(&out, "8 bytes)  current value =");
+    assert_contains(&out, "Watchpoint 1 deleted");
+    assert_contains(&out, "No watchpoints are set");
 }

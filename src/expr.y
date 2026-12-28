@@ -1,9 +1,13 @@
 %grmtools{yacckind: Grmtools}
 %start Expr
 %token NUM FLOAT REG IDENT
+%left '||'
+%left '&&'
 %left '|'
 %left '^'
 %left '&'
+%left '==' '!='
+%left '<' '<=' '>' '>='
 %left '<<' '>>'
 %left '+' '-'
 %left '*' '/' '%'
@@ -21,6 +25,15 @@ Expr -> RawExpr:
     | Expr '*' Expr { RawExpr::Binary(BinOp::Mul, Box::new($1), Box::new($3)) }
     | Expr '/' Expr { RawExpr::Binary(BinOp::Div, Box::new($1), Box::new($3)) }
     | Expr '%' Expr { RawExpr::Binary(BinOp::Rem, Box::new($1), Box::new($3)) }
+    | Expr '||' Expr { RawExpr::Binary(BinOp::LogicalOr, Box::new($1), Box::new($3)) }
+    | Expr '&&' Expr { RawExpr::Binary(BinOp::LogicalAnd, Box::new($1), Box::new($3)) }
+    | Expr '==' Expr { RawExpr::Binary(BinOp::Eq, Box::new($1), Box::new($3)) }
+    | Expr '!=' Expr { RawExpr::Binary(BinOp::Ne, Box::new($1), Box::new($3)) }
+    | Expr '<' Expr { RawExpr::Binary(BinOp::Lt, Box::new($1), Box::new($3)) }
+    | Expr '<=' Expr { RawExpr::Binary(BinOp::Le, Box::new($1), Box::new($3)) }
+    | Expr '>' Expr { RawExpr::Binary(BinOp::Gt, Box::new($1), Box::new($3)) }
+    | Expr '>=' Expr { RawExpr::Binary(BinOp::Ge, Box::new($1), Box::new($3)) }
+    | '!' Expr %prec UMINUS { RawExpr::Unary(UnOp::LogicalNot, Box::new($2)) }
     | '-' Expr %prec UMINUS { RawExpr::Unary(UnOp::Neg, Box::new($2)) }
     | '+' Expr %prec UMINUS { RawExpr::Unary(UnOp::Plus, Box::new($2)) }
     | '~' Expr %prec UMINUS { RawExpr::Unary(UnOp::Not, Box::new($2)) }

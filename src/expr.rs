@@ -10,7 +10,7 @@ lrpar_mod!("expr.y");
 // `print`/`set` で使う簡易式評価器。
 // レジスタ参照 (`$rax` など)、DWARF 情報から解決するローカル変数/仮引数名
 // (`x` など)、10進/16進(`0x`)整数リテラル、浮動小数点リテラル(`3.4` 等)、
-// 四則演算・剰余、ビット演算 (`& | ^ ~ << >>`)、単項 `-`、メモリ参照
+// 比較・短絡論理演算、四則演算・剰余、ビット演算 (`& | ^ ~ << >>`)、単項 `-`、メモリ参照
 // (`*<addr式>`, 8バイトを読む) 、`()` による優先順位指定に対応する。
 // `*` は「前に値が続くか」で二項(乗算)/単項(デリファレンス)を判別する。
 // ビット演算・デリファレンスは整数のみに対応し、浮動小数点数を渡すとエラーになる。
@@ -44,6 +44,13 @@ impl Value {
         }
     }
 
+    pub fn is_truthy(self) -> bool {
+        match self {
+            Self::Int(i) => i != 0,
+            Self::Float(f) => f != 0.0,
+        }
+    }
+
     fn is_float(self) -> bool {
         matches!(self, Value::Float(_))
     }
@@ -57,7 +64,12 @@ fn require_int(v: Value, op: &str) -> Result<i64> {
 }
 
 /// 二項演算を行う。どちらかが浮動小数点数なら両方を f64 に昇格して計算する。
-fn numeric_binop(l: Value, r: Value, int_op: impl Fn(i64, i64) -> i64, float_op: impl Fn(f64, f64) -> f64) -> Value {
+fn numeric_binop(
+    l: Value,
+    r: Value,
+    int_op: impl Fn(i64, i64) -> i64,
+    float_op: impl Fn(f64, f64) -> f64,
+) -> Value {
     if l.is_float() || r.is_float() {
         Value::Float(float_op(l.as_f64(), r.as_f64()))
     } else {
@@ -80,6 +92,7 @@ pub enum UnOp {
     Neg,
     Plus,
     Not,
+    LogicalNot,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +107,14 @@ pub enum BinOp {
     Xor,
     Shl,
     Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LogicalAnd,
+    LogicalOr,
 }
 
 /// `[i]` の添字は(`arr[i+1]` のように)完全な式になりうるため、評価前の
@@ -126,8 +147,14 @@ fn parse_to_ast(input: &str) -> Result<RawExpr> {
     let lexer = lexerdef.lexer(input);
     let (res, errs) = expr_y::parse(&lexer);
     if !errs.is_empty() {
-        let msgs: Vec<String> = errs.iter().map(|e| e.pp(&lexer, &expr_y::token_epp)).collect();
-        bail!("{}", t!("expr.parse_failed_grmtools", msg = msgs.join(" / ")));
+        let msgs: Vec<String> = errs
+            .iter()
+            .map(|e| e.pp(&lexer, &expr_y::token_epp))
+            .collect();
+        bail!(
+            "{}",
+            t!("expr.parse_failed_grmtools", msg = msgs.join(" / "))
+        );
     }
     res.ok_or_else(|| anyhow::anyhow!("{}", t!("expr.empty")))
 }
@@ -148,6 +175,7 @@ fn eval_ast(ast: &RawExpr, dbg: &Debugger) -> Result<Value> {
                     Value::Float(f) => Value::Float(-f),
                 }),
                 UnOp::Plus => Ok(v),
+                UnOp::LogicalNot => Ok(Value::Int((!v.is_truthy()) as i64)),
                 UnOp::Not => Ok(Value::Int(!require_int(v, "~")?)),
             }
         }
@@ -160,6 +188,12 @@ fn eval_ast(ast: &RawExpr, dbg: &Debugger) -> Result<Value> {
         RawExpr::AddrOf(name) => Ok(Value::Int(dbg.variable_address(name)? as i64)),
         RawExpr::Binary(op, l, r) => {
             let left = eval_ast(l, dbg)?;
+            if matches!(op, BinOp::LogicalAnd) && !left.is_truthy() {
+                return Ok(Value::Int(0));
+            }
+            if matches!(op, BinOp::LogicalOr) && left.is_truthy() {
+                return Ok(Value::Int(1));
+            }
             let right = eval_ast(r, dbg)?;
             eval_binop(*op, left, right)
         }
@@ -172,6 +206,28 @@ fn eval_ast(ast: &RawExpr, dbg: &Debugger) -> Result<Value> {
 
 fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value> {
     match op {
+        BinOp::LogicalAnd | BinOp::LogicalOr => Ok(Value::Int(r.is_truthy() as i64)),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            macro_rules! compare {
+                ($a:expr, $b:expr) => {
+                    match op {
+                        BinOp::Eq => $a == $b,
+                        BinOp::Ne => $a != $b,
+                        BinOp::Lt => $a < $b,
+                        BinOp::Le => $a <= $b,
+                        BinOp::Gt => $a > $b,
+                        BinOp::Ge => $a >= $b,
+                        _ => unreachable!(),
+                    }
+                };
+            }
+            let result = if l.is_float() || r.is_float() {
+                compare!(l.as_f64(), r.as_f64())
+            } else {
+                compare!(l.as_i64(), r.as_i64())
+            };
+            Ok(Value::Int(result as i64))
+        }
         BinOp::Add => Ok(numeric_binop(l, r, |a, b| a.wrapping_add(b), |a, b| a + b)),
         BinOp::Sub => Ok(numeric_binop(l, r, |a, b| a.wrapping_sub(b), |a, b| a - b)),
         BinOp::Mul => Ok(numeric_binop(l, r, |a, b| a.wrapping_mul(b), |a, b| a * b)),
@@ -221,6 +277,11 @@ fn resolve_chain_steps(steps: &[RawChainStep], dbg: &Debugger) -> Result<Vec<Cha
             RawChainStep::Index(expr) => Ok(ChainStep::Index(eval_ast(expr, dbg)?.as_i64())),
         })
         .collect()
+}
+
+/// Validate syntax without accessing the inferior (also valid before `run`).
+pub fn validate(input: &str) -> Result<()> {
+    parse_to_ast(input).map(|_| ())
 }
 
 /// `input` を式として評価する。
