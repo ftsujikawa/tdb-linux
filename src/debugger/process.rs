@@ -1,4 +1,4 @@
-use super::{Debugger, DEBUGGEE_PID};
+use super::{Debugger, PendingBreak, DEBUGGEE_PID};
 use crate::registers;
 use anyhow::{anyhow, bail, Context, Result};
 use nix::sys::personality::{self, Persona};
@@ -444,9 +444,8 @@ impl Debugger {
         }
 
         self.reinstall_breakpoints(previous_bias)?;
-        let pending: Vec<_> = self.pending_breaks.drain(..).collect();
-        for (spec, condition) in pending {
-            if let Err(e) = self.break_at_spec_with_condition(&spec, condition.as_deref()) {
+        for (id, PendingBreak { spec, condition }) in std::mem::take(&mut self.pending_breaks) {
+            if let Err(e) = self.install_breakpoint_by_spec(id, &spec, condition) {
                 eprintln!(
                     "{}",
                     t!("dbg.bp_install_failed_named", spec = spec, err = e)

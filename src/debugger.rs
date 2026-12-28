@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use nix::sys::signal::Signal;
 use nix::unistd::Pid;
 use rust_i18n::t;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -61,8 +61,9 @@ pub struct Debugger {
     /// 取り除く前に `int3` を実行して未報告のまま停止していることがある。
     /// その停止を後で検出したときに、rip を戻して再開するために使う。
     removed_breakpoints: HashSet<u64>,
-    /// `run` 前に指定されたシンボル名ブレークポイント。起動時に解決する。
-    pending_breaks: Vec<(String, Option<String>)>,
+    /// 未実行のときに指定されたブレークポイント(番号→場所と条件)。番号は
+    /// 指定時に割り当て(`bp_ids` と共通の通し番号)、起動時に解決する。
+    pending_breaks: BTreeMap<u32, PendingBreak>,
     next_bp_id: u32,
     bp_ids: HashMap<u32, u64>,
     exited: bool,
@@ -122,6 +123,12 @@ pub struct Debugger {
     processes: HashSet<Pid>,
 }
 
+/// 起動時に解決する、未実行のときに指定されたブレークポイント。
+struct PendingBreak {
+    spec: String,
+    condition: Option<String>,
+}
+
 /// ハードウェアウォッチポイント1つ分の情報。
 
 /// ハードウェアウォッチポイント1つ分の情報。
@@ -150,7 +157,7 @@ impl Debugger {
             load_bias: 0,
             breakpoints: HashMap::new(),
             removed_breakpoints: HashSet::new(),
-            pending_breaks: Vec::new(),
+            pending_breaks: BTreeMap::new(),
             next_bp_id: 1,
             bp_ids: HashMap::new(),
             exited: false,

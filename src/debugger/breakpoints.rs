@@ -1,4 +1,4 @@
-use super::{parse_addr, source_path_matches, Debugger, Watchpoint};
+use super::{parse_addr, source_path_matches, Debugger, PendingBreak, Watchpoint};
 use crate::breakpoint::{Breakpoint, INT3};
 use crate::disasm;
 use crate::dwarf_info;
@@ -24,12 +24,19 @@ impl Debugger {
             crate::expr::validate(condition)?;
         }
         if !spec.starts_with('*') && !self.is_running() {
-            self.pending_breaks
-                .push((spec.to_string(), condition.map(str::to_string)));
+            self.pending_breaks.insert(
+                self.next_bp_id,
+                PendingBreak {
+                    spec: spec.to_string(),
+                    condition: condition.map(str::to_string),
+                },
+            );
+            self.next_bp_id += 1;
             println!("{}", t!("dbg.pending_break_deferred", spec = spec));
             return Ok(());
         }
         let id = self.next_bp_id;
+        let condition = condition.map(str::to_string);
         if let Some(hex) = spec.strip_prefix('*') {
             let addr = parse_addr(hex)?;
             // 実行時アドレスは起動するまで決まらないため、実行中以外は
@@ -37,13 +44,12 @@ impl Debugger {
             if !self.is_running() {
                 bail!("{}", t!("dbg.bp_addr_needs_process"));
             }
-            self.install_breakpoint(addr, format!("*{:#x}", addr))?;
+            self.install_breakpoint(id, addr, format!("*{:#x}", addr), condition)?;
         } else {
-            self.install_breakpoint_by_spec(spec)?;
+            self.install_breakpoint_by_spec(id, spec, condition)?;
         }
-        if let Some(addr) = self.bp_ids.get(&id) {
-            self.breakpoints.get_mut(addr).unwrap().condition = condition.map(str::to_string);
-        }
+        // 設置に失敗した場合は番号を消費しない。
+        self.next_bp_id += 1;
         Ok(())
     }
 
@@ -70,16 +76,26 @@ impl Debugger {
     /// ポイントを設置する。コロンを含み、コロンの右側が数値として解釈
     /// できれば `ファイル名:行番号` として扱い、そうでなければ関数名として
     /// 扱う。
-    pub(super) fn install_breakpoint_by_spec(&mut self, spec: &str) -> Result<()> {
+    pub(super) fn install_breakpoint_by_spec(
+        &mut self,
+        id: u32,
+        spec: &str,
+        condition: Option<String>,
+    ) -> Result<()> {
         if let Some((file_part, line_part)) = spec.rsplit_once(':') {
             if let Ok(line) = line_part.trim().parse::<u32>() {
-                return self.install_breakpoint_by_location(file_part.trim(), line);
+                return self.install_breakpoint_by_location(id, file_part.trim(), line, condition);
             }
         }
-        self.install_breakpoint_by_name(spec)
+        self.install_breakpoint_by_name(id, spec, condition)
     }
 
-    fn install_breakpoint_by_name(&mut self, name: &str) -> Result<()> {
+    fn install_breakpoint_by_name(
+        &mut self,
+        id: u32,
+        name: &str,
+        condition: Option<String>,
+    ) -> Result<()> {
         let sym = self
             .elf
             .find_by_name(name)
@@ -87,16 +103,27 @@ impl Debugger {
             .clone();
         let entry_addr = self.runtime_addr(sym.addr);
         let addr = self.skip_prologue_addr(&sym, entry_addr);
-        self.install_breakpoint(addr, name.to_string())
+        self.install_breakpoint(id, addr, name.to_string(), condition)
     }
 
     /// `ファイル名:行番号` にブレークポイントを設置する。指定行に実行可能な
     /// コードが無い場合(空行・宣言のみの行等)は、同じファイル内で指定行
     /// 以上の最小の行番号を持つ行に設置する(GDB と同様のフォールバック)。
-    fn install_breakpoint_by_location(&mut self, file_part: &str, line: u32) -> Result<()> {
+    fn install_breakpoint_by_location(
+        &mut self,
+        id: u32,
+        file_part: &str,
+        line: u32,
+        condition: Option<String>,
+    ) -> Result<()> {
         let (link_addr, file, actual_line) = self.resolve_file_line(file_part, line)?;
         let addr = self.runtime_addr(link_addr);
-        self.install_breakpoint(addr, format!("{}:{}", file.display(), actual_line))
+        self.install_breakpoint(
+            id,
+            addr,
+            format!("{}:{}", file.display(), actual_line),
+            condition,
+        )
     }
 
     /// `file_part`(フルパス・ファイル名・パスの末尾部分一致のいずれか、
@@ -156,7 +183,13 @@ impl Debugger {
     /// につき1つの実体しか持てない。ここで事前にはじくことで、既存の
     /// ブレークポイントが黙って上書きされたり、`bp_ids` に同じアドレスを
     /// 指す番号が複数できたりするのを防ぐ)。
-    fn install_breakpoint(&mut self, addr: u64, label: String) -> Result<()> {
+    fn install_breakpoint(
+        &mut self,
+        id: u32,
+        addr: u64,
+        label: String,
+        condition: Option<String>,
+    ) -> Result<()> {
         if self.breakpoints.contains_key(&addr) {
             let existing_id = self
                 .bp_ids
@@ -173,10 +206,9 @@ impl Debugger {
                 )
             );
         }
-        let id = self.next_bp_id;
-        self.next_bp_id += 1;
         self.bp_ids.insert(id, addr);
         let mut bp = Breakpoint::new(addr);
+        bp.condition = condition;
         if self.is_running() {
             if let Some(tid) = self.current_tid {
                 if let Err(e) = bp.enable(tid) {
@@ -239,22 +271,35 @@ impl Debugger {
     }
 
     pub fn list_breakpoints(&self) {
-        if self.bp_ids.is_empty() {
+        let mut ids: Vec<u32> = self
+            .bp_ids
+            .keys()
+            .chain(self.pending_breaks.keys())
+            .copied()
+            .collect();
+        if ids.is_empty() {
             println!("{}", t!("dbg.no_breakpoints"));
             return;
         }
-        for (id, addr) in self.bp_ids.iter() {
+        ids.sort_unstable();
+        for id in ids {
+            // 起動時に解決するものは、アドレスがまだ決まっていない。
+            if let Some(PendingBreak { spec, condition }) = self.pending_breaks.get(&id) {
+                println!("{}: {} {}", id, spec, t!("dbg.bp_inactive"));
+                if let Some(condition) = condition {
+                    println!("    if {}", condition);
+                }
+                continue;
+            }
+            let addr = &self.bp_ids[&id];
             let link_addr = addr.wrapping_sub(self.load_bias);
             let sym = match self.elf.find_by_addr(link_addr) {
                 Some(s) if link_addr == s.addr => s.name.clone(),
                 Some(s) => format!("{}+{:#x}", s.name, link_addr - s.addr),
                 None => "?".to_string(),
             };
-            let enabled = self
-                .breakpoints
-                .get(addr)
-                .map(|b| b.enabled)
-                .unwrap_or(false);
+            let enabled =
+                self.is_running() && self.breakpoints.get(addr).is_some_and(|bp| bp.enabled);
             let loc = match self.dwarf.lookup(link_addr) {
                 Some(row) => format!(" at {}:{}", row.file.display(), row.line),
                 None => String::new(),
@@ -281,6 +326,10 @@ impl Debugger {
     pub fn delete_breakpoint(&mut self, id: u32) -> Result<()> {
         if self.wp_ids.contains_key(&id) {
             return self.delete_watchpoint(id);
+        }
+        if self.pending_breaks.remove(&id).is_some() {
+            println!("{}", t!("dbg.bp_deleted", id = id));
+            return Ok(());
         }
         let addr = self
             .bp_ids

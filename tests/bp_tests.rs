@@ -412,7 +412,7 @@ mod break_target_cases {
             &out,
             "警告: ブレークポイント 'missing_break_function' の設置に失敗しました",
         );
-        assert_contains(&out, "ブレークポイント 1 を add (0x");
+        assert_contains(&out, "ブレークポイント 2 を add (0x");
         assert_contains(&out, "ブレークポイントで停止:");
     }
 
@@ -817,4 +817,85 @@ fn rerun_drops_unmapped_library_breakpoint_with_a_warning() {
     assert_count(rerun, "ブレークポイントで停止:", 3);
     assert_contains(rerun, "プロセスは終了しました (code=0)");
     assert_not_contains(&all, "エラー:");
+}
+
+/// `info breakpoints` を実行し、一覧の行だけを表示された順に返す。
+fn breakpoint_listing(session: &mut Session) -> Vec<String> {
+    let start = session.sync().len();
+    session.send(&["info breakpoints"]);
+    session.sync()[start..]
+        .lines()
+        .filter(|line| line.contains(": ") || line.starts_with("    if "))
+        .map(|line| line.trim_end().to_string())
+        .collect()
+}
+
+/// TC-BP-15: 起動前に指定したブレークポイントも番号順に一覧表示され、
+/// 削除できる。残りは同じ番号で設置される。
+#[test]
+fn deferred_breakpoints_are_listed_and_can_be_deleted() {
+    let target = build_example("break_target_no_pie", "break_target.c", &["-no-pie"]);
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["break main", "break break_target.c:15 if i == 2"]);
+    session.send(&["break add"]);
+    assert_eq!(
+        breakpoint_listing(&mut session),
+        [
+            "1: main (未実行)",
+            "2: break_target.c:15 (未実行)",
+            "    if i == 2",
+            "3: add (未実行)",
+        ]
+    );
+    session.send(&["delete 1", "delete 1"]);
+    assert_eq!(breakpoint_listing(&mut session).len(), 3);
+
+    session.send(&["run"]);
+    let listing = breakpoint_listing(&mut session);
+    assert_eq!(listing.len(), 3, "{listing:?}");
+    assert!(listing[0].starts_with("2: 0x"), "{listing:?}");
+    assert_eq!(listing[1], "    if i == 2");
+    assert!(listing[2].starts_with("3: 0x"), "{listing:?}");
+
+    session.send(&["continue"; 5]);
+    session.send(&["quit"]);
+    let out = session.finish();
+    assert_contains(&out, "ブレークポイント 1 を削除しました");
+    assert_count(&out, "エラー:", 1);
+    assert_contains(&out, "エラー: ブレークポイント 1 は存在しません");
+    // add で3回、15行目は i == 2 の1回だけ。main では停止しない。
+    assert_count(&out, "ブレークポイントで停止:", 4);
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
+
+/// TC-BP-16: 「(未実行)」は、`kill` 後と終了後にも表示され、`run` し直すと消える。
+#[test]
+fn breakpoints_are_listed_as_inactive_after_the_process_ends() {
+    let target = build_example("break_target_no_pie", "break_target.c", &["-no-pie"]);
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&["break add", "run"]);
+    let running = breakpoint_listing(&mut session);
+    assert_eq!(running.len(), 1, "{running:?}");
+    assert!(running[0].starts_with("1: 0x"), "{running:?}");
+    assert_not_contains(&running[0], "(未実行)");
+    let inactive = [format!("{} (未実行)", running[0])];
+
+    session.send(&["kill"]);
+    assert_eq!(breakpoint_listing(&mut session), inactive);
+    session.send(&["run"]);
+    assert_eq!(breakpoint_listing(&mut session), running);
+    session.send(&["continue"; 4]);
+    assert_eq!(breakpoint_listing(&mut session), inactive);
+
+    session.send(&["break main"]);
+    let mixed = breakpoint_listing(&mut session);
+    assert_eq!(mixed, [inactive[0].as_str(), "2: main (未実行)"]);
+    session.send(&["run"]);
+    let restarted = breakpoint_listing(&mut session);
+    assert_eq!(restarted.len(), 2, "{restarted:?}");
+    assert_eq!(restarted[0], running[0]);
+    assert!(restarted[1].starts_with("2: 0x"), "{restarted:?}");
+    assert_not_contains(&restarted[1], "(未実行)");
+    session.send(&["quit"]);
+    assert_not_contains(&session.finish(), "エラー:");
 }
