@@ -3,6 +3,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use std::time::Duration;
 use support::*;
 
 /// TC-BP-01: `break <func>` は関数シンボルの先頭ではなく、プロローグ
@@ -898,4 +899,75 @@ fn breakpoints_are_listed_as_inactive_after_the_process_ends() {
     assert_not_contains(&restarted[1], "(未実行)");
     session.send(&["quit"]);
     assert_not_contains(&session.finish(), "エラー:");
+}
+
+/// `fork_running_target.c` を `mode` で起動し、`function` で停止する。もう
+/// 片方のプロセスは動き続けている。
+fn stop_beside_running_process(mode: &str, function: &str) -> Session {
+    let target = build_example(
+        "fork_running_target",
+        "fork_running_target.c",
+        &["-pthread"],
+    );
+    let mut session = Session::spawn(&target, &[mode]);
+    session.send(&[&format!("break {function}"), "run", "continue"]);
+    assert_contains(&session.sync(), &format!("<{function}>"));
+    session
+}
+
+/// 最後まで実行し、`code` で終了したことを確かめて、全出力を返す。
+fn finish_with_code(mut session: Session, code: i32) -> String {
+    // 子の終了を知らせる SIGCHLD でも停止する。
+    session.send(&["continue", "continue"]);
+    session.wait_for(
+        &format!("プロセスは終了しました (code={code})"),
+        Duration::from_secs(10),
+    );
+    session.send(&["quit"]);
+    let out = session.finish();
+    assert_not_contains(&out, "SIGSTOP");
+    assert_not_contains(&out, "停止 (SIGTRAP)");
+    out
+}
+
+/// TC-BP-17: `fork` の子が動いている間に設定したブレークポイントでも、
+/// 子が停止する。子のメインスレッドが先に終了していてもよい。
+#[test]
+fn breakpoint_applies_to_a_running_child_process() {
+    for mode in ["parent", "thread"] {
+        let mut session = stop_beside_running_process(mode, "parent_ready");
+        session.send(&["break work", "continue"]);
+        let out = session.sync();
+        assert_count(&out, "<work>", 1);
+        // 子で停止し、子のメモリが変更されている。
+        assert_contains(&finish_with_code(session, 4), "(code=4)");
+    }
+}
+
+/// TC-BP-18: 子で停止している間に設定すると、動いている親にも反映される。
+#[test]
+fn breakpoint_set_in_a_child_applies_to_the_running_parent() {
+    let mut session = stop_beside_running_process("child", "child_ready");
+    session.send(&["break work", "continue"]);
+    let mut out = session.sync();
+    // 先に子の終了を知らせる SIGCHLD で停止することがある。
+    if !out.contains("<work>") {
+        session.send(&["continue"]);
+        out = session.sync();
+    }
+    assert_count(&out, "<work>", 1);
+    finish_with_code(session, 3);
+}
+
+/// TC-BP-19: 動いている子からもブレークポイントが取り除かれ、メモリが
+/// 元に戻る。設定と削除を繰り返しても、余計な停止は起きない。
+#[test]
+fn deleting_a_breakpoint_restores_a_running_child_process() {
+    let mut session = stop_beside_running_process("parent", "parent_ready");
+    for id in 2..12 {
+        session.send(&["break work", &format!("delete {id}")]);
+    }
+    let out = finish_with_code(session, 3);
+    assert_not_contains(&out, "<work>");
+    assert_not_contains(&out, "エラー:");
 }

@@ -648,13 +648,13 @@ impl Debugger {
                     // スレッドなら、`resume_or_hold` が判断して停止させたまま
                     // にする)。確実に停止しているこの時点で、ウォッチ
                     // ポイントを反映する。
-                    let _ = self.sync_watchpoints(tid);
+                    self.prepare_new_thread(tid);
                     self.resume_or_hold(tid);
                     continue;
                 }
                 if self.take_pause_stop(status) {
                     // 停止が遅れて間に合わなかった設定を、ここで反映する。
-                    let _ = self.sync_watchpoints(tid);
+                    self.prepare_new_thread(tid);
                     self.resume_or_hold(tid);
                     continue;
                 }

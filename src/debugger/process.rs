@@ -8,6 +8,7 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::{execv, fork, ForkResult, Pid};
 use rust_i18n::t;
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::path::Path;
@@ -148,20 +149,21 @@ impl Debugger {
     /// 消費せず (`WNOWAIT`)、後で `wait_and_report` が通常どおり報告する。
     /// 遅れて届く `SIGSTOP` は `pending_pause_stop` で読み飛ばす。終了した
     /// スレッドや、時間内に止まらないスレッドでは `action` を行わない。
-    fn with_thread_paused(&mut self, tid: Pid, action: impl Fn(&Self)) {
+    /// `action` を行ったかどうかを返す。
+    fn with_thread_paused(&mut self, tid: Pid, action: impl Fn(&Self)) -> bool {
         const TIMEOUT: Duration = Duration::from_secs(1);
         if registers::read_dr(tid, 7).is_ok() {
             action(self);
-            return;
+            return true;
         }
         // 終了処理中のスレッド(他のスレッドを待っているメインスレッドなど)は
         // 止まらない。
         if !Self::is_thread_running(tid) {
-            return;
+            return false;
         }
         // スレッド宛てに送る。追跡中の tid は tdb が回収するまで再利用されない。
         if unsafe { libc::syscall(libc::SYS_tkill, tid.as_raw(), libc::SIGSTOP) } != 0 {
-            return;
+            return false;
         }
         self.pending_pause_stop.insert(tid);
         let peek = WaitPidFlag::WEXITED
@@ -174,7 +176,7 @@ impl Debugger {
             match waitid(Id::Pid(tid), peek) {
                 Ok(WaitStatus::StillAlive) => {
                     if !Self::is_thread_running(tid) && registers::read_dr(tid, 7).is_err() {
-                        return;
+                        return false;
                     }
                     std::thread::sleep(Duration::from_micros(100));
                 }
@@ -186,17 +188,61 @@ impl Debugger {
                 ) => {
                     let _ = waitpid(tid, Some(WaitPidFlag::__WALL));
                     self.pending_pause_stop.remove(&tid);
+                    if self.pending_initial_stop.remove(&tid) {
+                        // 自動アタッチ直後の初回停止を兼ねていた。
+                        self.prepare_new_thread(tid);
+                    }
                     action(self);
                     self.resume_or_hold(tid);
-                    return;
+                    return true;
                 }
-                Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return,
+                Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
                 Ok(_) => {
                     action(self);
-                    return;
+                    return true;
                 }
             }
         }
+        false
+    }
+
+    /// 初回停止中の新しいスレッド/プロセス `tid` に、現在のウォッチポイントを
+    /// 設定する。別プロセスなら、`fork` と前後して設定されたブレークポイントも
+    /// そのメモリに反映する。
+    pub(super) fn prepare_new_thread(&self, tid: Pid) {
+        let _ = self.sync_watchpoints(tid);
+        if Self::process_of(tid) == Some(tid) {
+            for bp in self.breakpoints.values().filter(|bp| bp.enabled) {
+                let _ = bp.install_in(tid);
+            }
+        }
+    }
+
+    /// フォーカス中のものとは別のメモリを持つプロセス(`fork` の親子)の
+    /// それぞれについて、スレッドを1つ選び、停止させた状態で `action` を行う。
+    /// 終了済みのメインスレッドなどでは行えないため、同じプロセスの別の
+    /// スレッドを順に試す。
+    pub(super) fn for_each_other_process(&mut self, action: impl Fn(&Self, Pid)) {
+        let mut done: HashSet<Pid> = self
+            .current_tid
+            .and_then(Self::process_of)
+            .into_iter()
+            .collect();
+        for tid in self.threads.iter().copied().collect::<Vec<_>>() {
+            let Some(process) = Self::process_of(tid) else {
+                continue;
+            };
+            if !done.contains(&process) && self.with_thread_paused(tid, |dbg| action(dbg, tid)) {
+                done.insert(process);
+            }
+        }
+    }
+
+    /// スレッド `tid` が属するプロセス(スレッドグループ)の pid。
+    fn process_of(tid: Pid) -> Option<Pid> {
+        let status = fs::read_to_string(format!("/proc/{}/status", tid.as_raw())).ok()?;
+        let id = status.lines().find_map(|line| line.strip_prefix("Tgid:"))?;
+        id.trim().parse().ok().map(Pid::from_raw)
     }
 
     /// `tid` を1命令だけ (`step`) または次の停止まで進めて待つ。

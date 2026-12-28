@@ -5,6 +5,7 @@
 /examples/target
 /examples/thread_target
 /examples/fork_target
+/examples/fork_running_target
 /examples/leak_target
 /examples/break_target
 /examples/orphan_target

@@ -217,14 +217,12 @@ impl Debugger {
                 if let Err(e) = bp.enable(tid) {
                     eprintln!("{}", t!("dbg.bp_install_failed", err = e));
                 }
-                // 現在のプロセス以外にも既知のプロセス(fork(2) 由来の子)が
-                // あれば、そちらのメモリにも同じブレークポイントを反映する
-                // (ベストエフォート: 停止していないプロセスへの書き込みは
-                // 失敗しうるが、無視する)。
-                for &leader in &self.processes {
-                    if leader != tid {
-                        let _ = bp.install_in(leader);
-                    }
+                // 別のメモリを持つプロセス(`fork` の親子)にも反映する。
+                // 動作中なら一瞬だけ止める。
+                if bp.enabled {
+                    self.for_each_other_process(|_, tid| {
+                        let _ = bp.install_in(tid);
+                    });
                 }
             }
         }
@@ -345,6 +343,13 @@ impl Debugger {
             }
         } else {
             self.remove_breakpoint(addr)?;
+            if self.is_running() {
+                self.for_each_other_process(|dbg, tid| {
+                    if let Some(bp) = dbg.removed_breakpoints.get(&addr) {
+                        let _ = bp.remove_from(tid);
+                    }
+                });
+            }
         }
         println!("{}", t!("dbg.bp_deleted", id = id));
         Ok(())
