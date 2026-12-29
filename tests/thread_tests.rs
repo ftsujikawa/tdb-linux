@@ -815,3 +815,45 @@ fn continue_resumes_thread_whose_stop_was_reported_by_next() {
     assert_not_contains(&out, "SIGSEGV");
     assert_contains(&out, "プロセスは終了しました (code=0)");
 }
+
+/// TC-THR-26: 報告済みで停止しているほかのスレッドは、`step` や `next` でも
+/// 再開する。デバッグ情報のない関数(`pthread_barrier_wait`)に `step` で入り、
+/// その中でほかのスレッドを待つ場合に、そのスレッドを止めたままにすると固まる。
+#[test]
+fn step_into_undebugged_call_resumes_other_reported_threads() {
+    let target = build_example("lock_target", "lock_target.c", &["-pthread"]);
+    // 実行ごとにタイミングが変わるため、同じ手順を繰り返す。相対パスで起動する
+    // と、固まる頻度が上がる(テストは CARGO_MANIFEST_DIR で実行される)。
+    let relative = target
+        .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+        .expect("fixture should be under the manifest dir")
+        .to_path_buf();
+    let join = include_str!("../examples/lock_target.c")
+        .lines()
+        .position(|line| line.contains("pthread_join(threads[i]"))
+        .expect("join line should exist")
+        + 1;
+    for _ in 0..24 {
+        let mut session = Session::spawn(&relative, &[]);
+        session.send(&[
+            "break worker",
+            &format!("break lock_target.c:{join}"),
+            "run",
+            "continue",
+            "continue",
+            "thread 2",
+            "next",
+            "step",
+            "delete 1",
+            "delete 2",
+            "continue",
+            "continue",
+            "continue",
+            "continue",
+            "quit",
+        ]);
+        let out = session.finish();
+        assert_not_contains(&out, "SIGSEGV");
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+    }
+}

@@ -164,6 +164,7 @@ impl Debugger {
     }
 
     pub fn stepi(&mut self) -> Result<()> {
+        self.resume_other_stopped_threads();
         let Some(status) = self.step_instruction()? else {
             return Ok(());
         };
@@ -172,6 +173,7 @@ impl Debugger {
 
     /// call 命令をまたいでステップ実行する (機械語命令単位)。
     pub fn nexti(&mut self) -> Result<()> {
+        self.resume_other_stopped_threads();
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
         let code = self.read_mem_for_display(regs.rip, 16).unwrap_or_default();
@@ -435,6 +437,7 @@ impl Debugger {
 
     fn step_line_inner(&mut self) -> Result<()> {
         self.pid()?;
+        self.resume_other_stopped_threads();
         let pid = self.pid()?;
         let start_line = {
             let regs = registers::get_regs(pid)?;
@@ -498,6 +501,7 @@ impl Debugger {
 
     fn next_line_inner(&mut self) -> Result<()> {
         self.pid()?;
+        self.resume_other_stopped_threads();
         let pid = self.pid()?;
         let start_line = {
             let regs = registers::get_regs(pid)?;
