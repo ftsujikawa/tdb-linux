@@ -822,6 +822,7 @@ impl Debugger {
             .resolve_thread_id(id)
             .ok_or_else(|| anyhow!("{}", t!("dbg.thread_not_found", id = id)))?;
         let display_id = self.canonical_thread_id(tid, id);
+        self.report_unreported_hit_before_lock(tid)?;
         let regs = self
             .fixup_breakpoint_rip(tid)
             .map_err(|_| anyhow!("{}", t!("dbg.thread_not_stopped", id = display_id)))?;

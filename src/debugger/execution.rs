@@ -163,6 +163,54 @@ impl Debugger {
         }
     }
 
+    /// `lock` 中に報告せず停止させたスレッドが、ブレークポイントの `int3` の
+    /// 直後で止まっていれば、`rip` をそのブレークポイントまで戻す。`unlock`
+    /// 後に再開すると同じ `int3` を再び実行し、ヒットとして報告される
+    /// (踏み越えてしまうと、このヒットは失われる)。
+    fn hold_breakpoint_hit(&mut self, tid: Pid) {
+        let Ok(mut regs) = registers::get_regs(tid) else {
+            return;
+        };
+        let bp_addr = regs.rip.wrapping_sub(1);
+        if self.breakpoints.get(&bp_addr).is_some_and(|bp| bp.enabled) && !is_single_step_trap(tid)
+        {
+            regs.rip = bp_addr;
+            let _ = registers::set_regs(tid, &regs);
+        }
+    }
+
+    /// `lock` の対象 `tid` が、まだ報告していないブレークポイントのヒット
+    /// (`int3` の直後で停止)で止まっていれば、それを今報告する。報告せずに
+    /// ロックして `continue` すると、そのヒットを踏み越えて失われる。
+    pub(super) fn report_unreported_hit_before_lock(&mut self, tid: Pid) -> Result<()> {
+        let Ok(regs) = registers::get_regs(tid) else {
+            return Ok(());
+        };
+        let bp_addr = regs.rip.wrapping_sub(1);
+        let unreported = self.breakpoints.get(&bp_addr).is_some_and(|bp| bp.enabled)
+            && !is_single_step_trap(tid);
+        if !unreported {
+            return Ok(());
+        }
+        self.current_tid = Some(tid);
+        // 既存のロックが対象の停止を取り込まないよう、一時的に外す。
+        let previous_lock = self.locked_tid.take();
+        let mut status = WaitStatus::Stopped(tid, Signal::SIGTRAP);
+        let outcome = loop {
+            match self.handle_wait_status(status) {
+                Ok(WaitOutcome::Reported) => {
+                    self.note_reported_stop();
+                    break Ok(());
+                }
+                Ok(WaitOutcome::Resumed) => break Ok(()),
+                Ok(WaitOutcome::Again(next)) => status = next,
+                Err(err) => break Err(err),
+            }
+        };
+        self.locked_tid = previous_lock;
+        outcome
+    }
+
     pub fn stepi(&mut self) -> Result<()> {
         self.resume_other_stopped_threads();
         let Some(status) = self.step_instruction()? else {
@@ -900,6 +948,9 @@ impl Debugger {
                 // 送った `SIGSTOP` によるものが典型)。報告せず、
                 // 停止させたままにする(再開しない)。他のシグナルは、`unlock`
                 // で再開するときに渡す。
+                if sig == Signal::SIGTRAP {
+                    self.hold_breakpoint_hit(tid);
+                }
                 self.record_signal(tid, sig);
                 return Ok(WaitOutcome::Resumed);
             }

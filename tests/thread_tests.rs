@@ -857,3 +857,42 @@ fn step_into_undebugged_call_resumes_other_reported_threads() {
         assert_contains(&out, "プロセスは終了しました (code=0)");
     }
 }
+
+/// TC-THR-27: `lock` したスレッドが、まだ報告していないブレークポイントの
+/// ヒットで止まっていても、そのヒットを報告してから `unlock` する。報告せずに
+/// 踏み越えると、`unlock` 後の `continue` でヒットが失われ、`worker` が
+/// 2回ヒットするはずなのに1回しか報告されない。
+#[test]
+fn lock_reports_unreported_breakpoint_hit_of_locked_thread() {
+    let target = build_example("lock_target", "lock_target.c", &["-pthread"]);
+    let create = include_str!("../examples/lock_target.c")
+        .lines()
+        .position(|line| line.contains("pthread_create(&threads[i]"))
+        .expect("create line should exist")
+        + 1;
+    // ヒットが失われるのは実行ごとのタイミングによるため、12回の別々の実行で行う。
+    for _ in 0..12 {
+        let mut session = Session::spawn(&target, &[]);
+        session.send(&[
+            "break worker",
+            &format!("break lock_target.c:{create}"),
+            "run",
+            "continue",
+            "continue",
+            "lock 2",
+            "unlock",
+            "continue",
+            "continue",
+            "continue",
+            "continue",
+            "continue",
+            "continue",
+            "continue",
+            "quit",
+        ]);
+        let out = session.finish();
+        assert_count(&out, "<worker>", 2);
+        assert_not_contains(&out, "SIGSEGV");
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+    }
+}
