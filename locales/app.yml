@@ -240,8 +240,14 @@ repl.lang_current:
   ja: "現在の言語: %{lang}"
   en: "Current language: %{lang}"
 repl.usage_examine_bytes:
-  ja: "使い方: x/<バイト数> <アドレス>"
-  en: "Usage: x/<byte-count> <address>"
+  ja: "使い方: x/<バイト数> <アドレス(16進)|$レジスタ名>"
+  en: "Usage: x/<byte-count> <hex-address|$register>"
+repl.examine_bad_count:
+  ja: "バイト数は1以上の整数で指定してください: '%{s}'"
+  en: "The byte count must be a positive integer: '%{s}'"
+repl.examine_bad_addr:
+  ja: "アドレスの解析に失敗しました (16進数か $レジスタ名を指定してください): '%{s}'"
+  en: "Failed to parse address (please specify a hexadecimal number or $register): '%{s}'"
 repl.unknown_command:
   ja: "不明なコマンド: '%{cmd}' ('help' を参照)"
   en: "Unknown command: '%{cmd}' (see 'help')"
@@ -266,9 +272,6 @@ repl.usage_watch:
 repl.watch_len_parse_failed:
   ja: "長さの解析に失敗しました: '%{s}'"
   en: "Failed to parse length: '%{s}'"
-repl.usage_examine_n:
-  ja: "使い方: x/<n> <addr>"
-  en: "Usage: x/<n> <addr>"
 repl.usage_set_full:
   ja: "使い方: set $<レジスタ名>=<式> | set *<addr式>=<式> | set <変数名>=<式> | set <変数名>-><メンバ名>=<式> | set <変数名>.<メンバ名>=<式> | set <変数名>[<添字>]=<式>"
   en: "Usage: set $<register>=<expr> | set *<addr-expr>=<expr> | set <var>=<expr> | set <var>-><member>=<expr> | set <var>.<member>=<expr> | set <var>[<index>]=<expr>"

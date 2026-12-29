@@ -243,14 +243,7 @@ fn dispatch(dbg: &mut Debugger, line: &str) -> bool {
             }
             return false;
         }
-        other if other == "x" || other.starts_with("x/") => {
-            if !rest.is_empty() {
-                handle_examine(dbg, other, &rest)
-            } else {
-                println!("{}", t!("repl.usage_examine_bytes"));
-                Ok(())
-            }
-        }
+        other if other == "x" || other.starts_with("x/") => handle_examine(dbg, other, &rest),
         other => {
             println!("{}", t!("repl.unknown_command", cmd = other));
             Ok(())
@@ -487,32 +480,52 @@ fn handle_watch(dbg: &mut Debugger, rest: &[&str]) -> anyhow::Result<()> {
     dbg.watch_variable(target)
 }
 
+/// `x/<n> <addr|$reg>` または `x /<n> <addr|$reg>` を実行する。`<n>` を省略した
+/// 場合は16バイト。
 fn handle_examine(dbg: &Debugger, cmd: &str, rest: &[&str]) -> anyhow::Result<()> {
-    let count: usize = cmd
-        .split_once('/')
-        .and_then(|(_, n)| n.parse().ok())
-        .or_else(|| {
-            rest.first()
-                .and_then(|s| s.strip_prefix('/'))
-                .and_then(|n| n.parse().ok())
-        })
-        .unwrap_or(16);
-    let addr_str = rest
-        .last()
-        .ok_or_else(|| anyhow::anyhow!("{}", t!("repl.usage_examine_n")))?;
-    let addr = if let Some(reg) = addr_str.strip_prefix('$') {
-        dbg.get_reg(reg)?
-    } else {
-        let addr_str = addr_str.trim_start_matches("0x").trim_start_matches("0X");
-        u64::from_str_radix(addr_str, 16)?
+    const DEFAULT_COUNT: u64 = 16;
+    const LINE_LEN: u64 = 8;
+    let attached = cmd.split_once('/').map(|(_, count)| count);
+    let separate = rest.first().and_then(|word| word.strip_prefix('/'));
+    let (count, operands) = match (attached, separate) {
+        (Some(count), _) => (Some(count), rest),
+        (None, Some(count)) => (Some(count), &rest[1..]),
+        (None, None) => (None, rest),
     };
-    let bytes = dbg.read_mem(addr, count)?;
-    for (i, chunk) in bytes.chunks(8).enumerate() {
-        print!("{:#018x}:", addr + (i * 8) as u64);
-        for b in chunk {
+    let &[addr] = operands else {
+        println!("{}", t!("repl.usage_examine_bytes"));
+        return Ok(());
+    };
+    let count = match count {
+        Some(text) => text
+            .parse::<u64>()
+            .ok()
+            .filter(|&count| count > 0)
+            .ok_or_else(|| anyhow::anyhow!("{}", t!("repl.examine_bad_count", s = text)))?,
+        None => DEFAULT_COUNT,
+    };
+    let addr = match addr.strip_prefix('$') {
+        Some(reg) => dbg.get_reg(reg)?,
+        None => {
+            let digits = addr
+                .strip_prefix("0x")
+                .or_else(|| addr.strip_prefix("0X"))
+                .unwrap_or(addr);
+            u64::from_str_radix(digits, 16)
+                .map_err(|_| anyhow::anyhow!("{}", t!("repl.examine_bad_addr", s = addr)))?
+        }
+    };
+    // バイト数が大きくても、読める所までは表示する。
+    let mut offset = 0;
+    while offset < count {
+        let line_addr = addr.wrapping_add(offset);
+        let bytes = dbg.read_mem(line_addr, LINE_LEN.min(count - offset) as usize)?;
+        print!("{:#018x}:", line_addr);
+        for b in bytes {
             print!(" {:02x}", b);
         }
         println!();
+        offset += LINE_LEN;
     }
     Ok(())
 }

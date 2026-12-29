@@ -1165,3 +1165,89 @@ fn breakpoint_condition_can_use_globals() {
     assert_contains(&out, "変数 'no_such' が見つかりません");
     assert_contains(&out, "プロセスは終了しました (code=20)");
 }
+
+/// TC-EXPR-33 (異常系): `x` のバイト数・アドレス・引数の数の誤りは、既定値で
+/// 実行せずに理由を表示する。
+#[test]
+fn examine_rejects_invalid_counts_addresses_and_extra_arguments() {
+    let out = run_script(
+        &target_hello(),
+        &[],
+        &[
+            "x/8 $rsp",
+            "break main",
+            "run",
+            "continue",
+            "x/abc $rsp",
+            "x/ $rsp",
+            "x/0 $rsp",
+            "x/-1 $rsp",
+            "x /8xb $rsp",
+            "x/99999999999999999999 $rsp",
+            "x/8 zz",
+            "x 0x",
+            "x/8 0x0x10",
+            "x/8 0x12345678901234567",
+            "x",
+            "x/8",
+            "x /8",
+            "x/8 $rsp 10",
+            "x/8 $no_such",
+            "quit",
+        ],
+    );
+    assert_count(&out, "エラー: プロセスは実行されていません", 1);
+    assert_count(
+        &out,
+        "エラー: バイト数は1以上の整数で指定してください: '",
+        6,
+    );
+    assert_count(&out, "エラー: アドレスの解析に失敗しました", 4);
+    assert_count(&out, "使い方: x/<バイト数>", 4);
+    assert_count(&out, "エラー: 不明なレジスタ: no_such", 1);
+    assert_not_contains(&out, "invalid digit");
+    // どれもメモリの内容は表示しない。
+    assert!(
+        !out.lines()
+            .any(|line| line.starts_with("0x") && line[2..].contains(": ")),
+        "{out}"
+    );
+}
+
+/// TC-EXPR-34 (境界値): 大きなバイト数でも tdb は終了せず、読める所まで表示
+/// してからエラーになる。8の倍数でない数と、省略時の16バイトも確認する。
+#[test]
+fn examine_prints_the_readable_part_of_a_large_range() {
+    let rows = |out: &str| {
+        out.lines()
+            .filter(|line| line.starts_with("0x") && line.contains(": "))
+            .map(|line| line.split_whitespace().count() - 1)
+            .collect::<Vec<_>>()
+    };
+    let at_main = |command: &str| {
+        run_script(
+            &target_hello(),
+            &[],
+            &[
+                "break main",
+                "run",
+                "continue",
+                command,
+                "print 1 + 1",
+                "quit",
+            ],
+        )
+    };
+    let out = at_main("x/99999999999999 $rsp");
+    let lengths = rows(&out);
+    assert!(
+        lengths.len() > 2 && lengths.iter().all(|&n| n == 8),
+        "{lengths:?}"
+    );
+    assert_count(&out, "エラー: メモリ読み取りに失敗", 1);
+    assert_contains(&out, "1 + 1 = ");
+
+    assert_eq!(rows(&at_main("x/11 $rsp")), [8, 3]);
+    assert_eq!(rows(&at_main("x /1 $rsp")), [1]);
+    assert_eq!(rows(&at_main("x $rsp")), [8, 8]);
+}
