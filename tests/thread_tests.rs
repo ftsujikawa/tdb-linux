@@ -623,3 +623,93 @@ fn thread_created_by_next_while_locked_waits_for_unlock() {
     session.send(&["quit"]);
     session.finish();
 }
+
+/// TC-THR-19: `pthread_join` を `step`/`next` でまたぐ間に、待っている相手の
+/// スレッドがブレークポイントで停止したら、フォーカスを移して報告する。
+/// 短い呼び出しは、別のスレッドが停止していても中断しない。
+#[test]
+fn stop_in_the_joined_thread_interrupts_step_and_next() {
+    let first = create_target_line("/* first line */");
+    for command in ["step", "next"] {
+        let mut session = stop_in_create_target(&[], "/* first line */");
+        let out = output_of(&mut session, &["break worker", command]);
+        assert_contains(&out, &format!("create_target.c:{}\n", first + 1));
+        assert_not_contains(&out, "ブレークポイントで停止:");
+
+        let out = output_of(&mut session, &[command, "info threads"]);
+        assert_count(&out, "ブレークポイントで停止:", 1);
+        assert_contains(&out, "<worker>");
+        assert_eq!(focused_thread_id(&out), "2", "{out}");
+
+        // 移った先のスレッドで、そのまま行単位の実行を続けられる。
+        let out = output_of(&mut session, &["next", "print arg"]);
+        assert_not_contains(&out, "エラー:");
+        assert_contains(&out, "return arg;");
+        assert_contains(&out, "arg = ");
+
+        // 中断した `next` の戻り先では停止しない。
+        let out = output_of(&mut session, &["delete 2", "continue"]);
+        assert_contains(&out, "プロセスは終了しました (code=2)");
+        assert_not_contains(&out, "で停止:");
+        assert_not_contains(&out, "SIGTRAP");
+        session.send(&["quit"]);
+        session.finish();
+    }
+}
+
+/// TC-THR-20: 待っている相手のスレッドが、条件の成立しないブレークポイントを
+/// 通っても、`next` は固まらず中断もしない。
+#[test]
+fn false_condition_in_the_joined_thread_does_not_interrupt_next() {
+    let mut session = stop_in_create_target(&[], "/* first line */");
+    let line = create_target_line("/* first line */");
+    let out = output_of(&mut session, &["break worker if arg == 9", "next", "next"]);
+    assert_contains(&out, &format!("create_target.c:{}\n", line + 2));
+    let out = output_of(&mut session, &["info threads", "next", "next", "continue"]);
+    assert_eq!(focused_thread_id(&out), "1", "{out}");
+    assert_not_contains(&out, "で停止:");
+    assert_contains(&out, "プロセスは終了しました (code=2)");
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-THR-21: 待っている相手のスレッドが、`next` の戻り先と同じ場所を通っても
+/// 固まらない。フォーカス中のスレッドが戻った時点で次の行に進む。
+#[test]
+fn joined_thread_passing_the_same_return_address_does_not_block_next() {
+    let mut session = stop_in_create_target(&["shared"], "/* shared call */");
+    let line = create_target_line("/* shared call */");
+    let out = output_of(&mut session, &["delete 1", "next", "info threads"]);
+    assert_contains(&out, &format!("create_target.c:{}\n", line + 1));
+    assert_eq!(focused_thread_id(&out), "1", "{out}");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=4)");
+    session.send(&["quit"]);
+    session.finish();
+}
+
+/// TC-THR-22: `next` で待っている相手のスレッドのウォッチポイントと
+/// シグナルによる停止も、フォーカスを移して報告する。
+#[test]
+fn watchpoint_and_signal_in_the_joined_thread_are_reported_by_next() {
+    let mut session = stop_in_create_target(&[], "/* first line */");
+    let out = output_of(
+        &mut session,
+        &["watch count", "next", "next", "info threads"],
+    );
+    assert_contains(&out, "新値 = 0x1");
+    assert_eq!(focused_thread_id(&out), "2", "{out}");
+    let out = output_of(&mut session, &["delete 2", "continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=2)");
+    session.send(&["quit"]);
+    session.finish();
+
+    let mut session = stop_in_create_target(&["signal"], "/* join raiser */");
+    let out = output_of(&mut session, &["next", "info threads"]);
+    assert_contains(&out, "シグナル SIGUSR1 を受信して停止しました");
+    assert_eq!(focused_thread_id(&out), "2", "{out}");
+    let out = output_of(&mut session, &["continue"]);
+    assert_contains(&out, "プロセスは終了しました (code=6)");
+    session.send(&["quit"]);
+    session.finish();
+}

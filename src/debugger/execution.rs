@@ -22,6 +22,26 @@ enum StepStop {
     Unexpected,
 }
 
+/// `waitpid` で受け取ったイベントを処理した結果。
+enum WaitOutcome {
+    /// 停止や終了を報告した。
+    Reported,
+    /// 報告する必要が無く、対象のスレッドを再開した(または止めたままにした)。
+    Resumed,
+    /// 再開した対象が続けて返した、まだ処理していない状態。
+    Again(WaitStatus),
+}
+
+/// `finish_undebugged_frame` の結果。
+enum FrameFinish {
+    /// 呼び出し元まで戻ったか、途中で停止・終了した。
+    Stopped,
+    /// スタックトップが戻りアドレスではなく、何も実行していない。
+    NotInCall,
+    /// 別のスレッドの停止を報告したため、待つのをやめた。
+    Interrupted,
+}
+
 impl Debugger {
     /// 現在の `rip` に有効なブレークポイントがあれば、それを一時的に元の
     /// バイトへ戻して1命令だけ実行し、書き戻す。この1命令の実行中に
@@ -334,9 +354,13 @@ impl Debugger {
                         Some(_) if self.report_new_line(rip, &start_line) => return Ok(()),
                         Some(_) => continue,
                         None => {
-                            if !self.finish_undebugged_frame(from)? {
-                                self.show_stop_location(rip);
-                                return Ok(());
+                            match self.finish_undebugged_frame(from)? {
+                                FrameFinish::Stopped => {}
+                                FrameFinish::NotInCall => {
+                                    self.show_stop_location(rip);
+                                    return Ok(());
+                                }
+                                FrameFinish::Interrupted => return Ok(()),
                             }
                             if self.exited {
                                 return Ok(());
@@ -410,9 +434,13 @@ impl Debugger {
                             return Ok(());
                         }
                         None => {
-                            if !self.finish_undebugged_frame(regs.rip)? {
-                                self.show_stop_location(rip);
-                                return Ok(());
+                            match self.finish_undebugged_frame(regs.rip)? {
+                                FrameFinish::Stopped => {}
+                                FrameFinish::NotInCall => {
+                                    self.show_stop_location(rip);
+                                    return Ok(());
+                                }
+                                FrameFinish::Interrupted => return Ok(()),
                             }
                             if self.exited {
                                 return Ok(());
@@ -429,8 +457,9 @@ impl Debugger {
 
     /// 戻りアドレス `ret_addr` に一時ブレークポイントを置いて `continue` する
     /// (`call` をまたいで実行する処理の共通部分)。`step_over_current_breakpoint`
-    /// の実行中にプロセスが終了した場合は `Ok(None)` を返す(呼び出し元は
-    /// メッセージ表示済みとして扱ってよい)。それ以外の場合は wait 状態と、
+    /// の実行中にプロセスが終了した場合や、別のスレッドの停止を報告して待つのを
+    /// やめた場合は `Ok(None)` を返す(呼び出し元はメッセージ表示済みとして
+    /// 扱ってよい)。それ以外の場合は wait 状態と、
     /// このブレークポイントが呼び出し元にとって一時的なもの(既存のもの
     /// ではなく今回新たに設置した)かどうかを返す。一時ブレークポイントの
     /// 削除は、呼び出し元が `rip` 補正を済ませた後に行うこと
@@ -451,15 +480,19 @@ impl Debugger {
         if self.exited {
             return Ok(None);
         }
-        let status = self.cont_until_return(ret_addr, rsp)?;
-        Ok(Some((status, !had_bp)))
+        let status = self.cont_until_return(ret_addr, rsp);
+        if !had_bp && !self.exited && !matches!(status, Ok(Some(_))) {
+            self.remove_breakpoint(ret_addr)?;
+        }
+        Ok(status?.map(|status| (status, !had_bp)))
     }
 
     /// フォーカス中のスレッドを再開し、`ret_addr` の一時ブレークポイントか、
     /// それ以外の理由で停止するまで待つ。`rsp` は戻ったときの値。再帰の奥で
     /// 同じアドレスに達しただけの場合や、ウォッチポイントの有効範囲を調べる
     /// 内部用のもの、条件が成立しないものに達した場合は、そのまま通り過ぎる。
-    fn cont_until_return(&mut self, ret_addr: u64, rsp: u64) -> Result<WaitStatus> {
+    /// 別のスレッドの停止を報告して待つのをやめた場合は `None` を返す。
+    fn cont_until_return(&mut self, ret_addr: u64, rsp: u64) -> Result<Option<WaitStatus>> {
         let pid = self.pid()?;
         let target = ReturnTarget {
             tid: pid,
@@ -467,15 +500,17 @@ impl Debugger {
             rsp,
         };
         loop {
-            let status = self.resume_and_wait(pid, false)?;
+            let Some(status) = self.resume_until_stop(pid)? else {
+                return Ok(None);
+            };
             if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP)) {
-                return Ok(status);
+                return Ok(Some(status));
             }
             if !is_int3_trap(pid) {
                 if self.clear_stale_watch_hit(pid)? {
                     continue;
                 }
-                return Ok(status);
+                return Ok(Some(status));
             }
             let mut regs = registers::get_regs(pid)?;
             let addr = regs.rip.wrapping_sub(1);
@@ -483,7 +518,7 @@ impl Debugger {
                 || target.is_reached(pid, addr, regs.rsp)
                 || self.leaves_watch_scope(pid, addr, regs.rsp)
             {
-                return Ok(status);
+                return Ok(Some(status));
             }
             // 条件は、元の命令の位置に戻した状態で評価する。
             let after_int3 = regs.rip;
@@ -492,14 +527,14 @@ impl Debugger {
             if self.user_breakpoint_matches(addr).unwrap_or(true) {
                 regs.rip = after_int3;
                 registers::set_regs(pid, &regs)?;
-                return Ok(status);
+                return Ok(Some(status));
             }
             let status = self.single_step_raw()?;
             if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP))
                 || !is_single_step_trap(pid)
                 || registers::read_dr(pid, 6)? & 0b1111 != 0
             {
-                return Ok(status);
+                return Ok(Some(status));
             }
         }
     }
@@ -511,20 +546,20 @@ impl Debugger {
     ///
     /// `main` やスレッド関数、コールバックの最後の `ret` でデバッグ情報の
     /// ない呼び出し元へ戻った場合など、スタックトップが戻りアドレスでない
-    /// ときは、何も実行せずに `false` を返す。無関係な値を戻りアドレスと
+    /// ときは、何も実行せずに `NotInCall` を返す。無関係な値を戻りアドレスと
     /// みなすと、読み書きできないアドレスでエラーになるだけでなく、データ
     /// 領域に `int3` を書き込んでしまう恐れがある。
-    fn finish_undebugged_frame(&mut self, from: u64) -> Result<bool> {
+    fn finish_undebugged_frame(&mut self, from: u64) -> Result<FrameFinish> {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
         let executed = self.read_mem_for_display(from, 4).unwrap_or_default();
         if is_ret_instruction(&executed) {
-            return Ok(false);
+            return Ok(FrameFinish::NotInCall);
         }
         let ret_bytes = self.read_mem(regs.rsp, 8)?;
         let ret_addr = u64::from_ne_bytes(ret_bytes.try_into().unwrap());
         if !self.follows_call_instruction(ret_addr) {
-            return Ok(false);
+            return Ok(FrameFinish::NotInCall);
         }
 
         let had_bp = self.breakpoints.contains_key(&ret_addr);
@@ -533,7 +568,14 @@ impl Debugger {
             tmp.enable(pid)?;
             self.breakpoints.insert(ret_addr, tmp);
         }
-        match self.cont_until_return(ret_addr, regs.rsp.wrapping_add(8))? {
+        let status = self.cont_until_return(ret_addr, regs.rsp.wrapping_add(8));
+        let Ok(Some(status)) = status else {
+            if !had_bp && !self.exited {
+                self.remove_breakpoint(ret_addr)?;
+            }
+            return status.map(|_| FrameFinish::Interrupted);
+        };
+        match status {
             WaitStatus::Exited(tid, code) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
@@ -555,7 +597,7 @@ impl Debugger {
         if !had_bp && !self.exited {
             self.remove_breakpoint(ret_addr)?;
         }
-        Ok(true)
+        Ok(FrameFinish::Stopped)
     }
 
     /// `addr` の直前に `call` 命令があるか(= 戻りアドレスとしてあり得るか)。
@@ -629,171 +671,207 @@ impl Debugger {
                 Some(status) => status,
                 None => waitpid(None, Some(WaitPidFlag::__WALL))?,
             };
-
-            if let WaitStatus::PtraceEvent(creator, Signal::SIGTRAP, _) = status {
-                // 初回停止は、このループが受け取ったときに処理する。
-                self.register_created_thread(status);
-                self.resume_or_hold(creator);
-                continue;
+            match self.handle_wait_status(status)? {
+                WaitOutcome::Reported => return Ok(()),
+                WaitOutcome::Resumed => {}
+                WaitOutcome::Again(status) => initial_status = Some(status),
             }
+        }
+    }
 
-            if let WaitStatus::Stopped(tid, _) = status {
-                // 未登録なら念のため登録する(通常は CLONE イベント側で
-                // 先に登録済みのはずだが、イベントが逆順で届く可能性に備える)。
-                self.register_thread(tid);
-                if self.pending_initial_stop.remove(&tid) {
-                    // TRACECLONE による新規スレッドの自動アタッチ直後の初回
-                    // 停止。カーネル/タイミングにより SIGTRAP のことも
-                    // SIGSTOP のこともあるため、シグナル種別を問わず
-                    // 無条件に読み飛ばす(ただし `lock` 中でロック対象外の
-                    // スレッドなら、`resume_or_hold` が判断して停止させたまま
-                    // にする)。確実に停止しているこの時点で、ウォッチ
-                    // ポイントを反映する。
-                    self.prepare_new_thread(tid);
-                    self.resume_or_hold(tid);
-                    continue;
-                }
-                if self.take_pause_stop(status) {
-                    // 停止が遅れて間に合わなかった設定を、ここで反映する。
-                    self.prepare_new_thread(tid);
-                    self.resume_or_hold(tid);
-                    continue;
-                }
-                if self.locked_tid.map(|locked| locked != tid).unwrap_or(false) {
-                    // `lock` 中でロック対象以外のスレッドの停止(`lock` 時に
-                    // 送った `SIGSTOP` によるものが典型)。報告せず、
-                    // 停止させたままにする(再開しない)。
-                    continue;
-                }
+    /// `step`/`next` がフォーカス中のスレッドを待っている間に、別のスレッド
+    /// `tid` の停止を処理する。報告すべき停止なら、`continue` と同じように
+    /// フォーカスを移して報告し、`true` を返す。条件が成立しないブレーク
+    /// ポイントなどなら静かに再開し、フォーカスは変えない。
+    pub(super) fn report_other_stop(&mut self, tid: Pid) -> Result<bool> {
+        let focus = self.current_tid;
+        let mut status = waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))?;
+        if status == WaitStatus::StillAlive {
+            return Ok(false);
+        }
+        loop {
+            match self.handle_wait_status(status)? {
+                WaitOutcome::Reported => return Ok(true),
+                WaitOutcome::Resumed => break,
+                WaitOutcome::Again(next) => status = next,
             }
+        }
+        if focus.is_some_and(|focus| self.threads.contains(&focus)) {
+            self.current_tid = focus;
+        }
+        Ok(false)
+    }
 
-            if let WaitStatus::Stopped(tid, Signal::SIGTRAP) = status {
-                // 取り除く前のブレークポイントで停止していたスレッド。もう
-                // 停止する理由が無いので、元の命令から静かに再開する。
-                let mut regs = registers::get_regs(tid)?;
-                if let Some(addr) = self.removed_breakpoint_hit(tid, regs.rip) {
-                    regs.rip = addr;
-                    registers::set_regs(tid, &regs)?;
-                    // 取り除いたときに動作中だった `fork` の子には、まだ
-                    // `int3` が残っている。
-                    let _ = self.removed_breakpoints[&addr].remove_from(tid);
-                    self.resume_or_hold(tid);
-                    continue;
-                }
-                if self.clear_stale_watch_hit(tid)? {
-                    self.resume_or_hold(tid);
-                    continue;
-                }
+    /// `waitpid` で受け取った1つのイベントを処理する
+    /// (詳細は `wait_and_report` を参照)。
+    fn handle_wait_status(&mut self, status: WaitStatus) -> Result<WaitOutcome> {
+        if let WaitStatus::PtraceEvent(creator, Signal::SIGTRAP, _) = status {
+            // 初回停止は、このループが受け取ったときに処理する。
+            self.register_created_thread(status);
+            self.resume_or_hold(creator);
+            return Ok(WaitOutcome::Resumed);
+        }
+
+        if let WaitStatus::Stopped(tid, _) = status {
+            // 未登録なら念のため登録する(通常は CLONE イベント側で
+            // 先に登録済みのはずだが、イベントが逆順で届く可能性に備える)。
+            self.register_thread(tid);
+            if self.pending_initial_stop.remove(&tid) {
+                // TRACECLONE による新規スレッドの自動アタッチ直後の初回
+                // 停止。カーネル/タイミングにより SIGTRAP のことも
+                // SIGSTOP のこともあるため、シグナル種別を問わず
+                // 無条件に読み飛ばす(ただし `lock` 中でロック対象外の
+                // スレッドなら、`resume_or_hold` が判断して停止させたまま
+                // にする)。確実に停止しているこの時点で、ウォッチ
+                // ポイントを反映する。
+                self.prepare_new_thread(tid);
+                self.resume_or_hold(tid);
+                return Ok(WaitOutcome::Resumed);
             }
+            if self.take_pause_stop(status) {
+                // 停止が遅れて間に合わなかった設定を、ここで反映する。
+                self.prepare_new_thread(tid);
+                self.resume_or_hold(tid);
+                return Ok(WaitOutcome::Resumed);
+            }
+            if self.locked_tid.map(|locked| locked != tid).unwrap_or(false) {
+                // `lock` 中でロック対象以外のスレッドの停止(`lock` 時に
+                // 送った `SIGSTOP` によるものが典型)。報告せず、
+                // 停止させたままにする(再開しない)。
+                return Ok(WaitOutcome::Resumed);
+            }
+        }
 
-            match status {
-                WaitStatus::Exited(tid, code) => {
-                    let was_process_leader = Some(tid) != self.pid && self.processes.contains(&tid);
-                    self.on_thread_gone(tid);
-                    if self.processes.is_empty() || self.threads.is_empty() {
-                        self.mark_exited();
-                        println!("{}", t!("dbg.process_exited", code = code));
-                        return Ok(());
-                    }
-                    if was_process_leader {
-                        println!(
-                            "{}",
-                            t!("dbg.child_process_exited", pid = tid.as_raw(), code = code)
-                        );
-                    }
-                    continue;
+        if let WaitStatus::Stopped(tid, Signal::SIGTRAP) = status {
+            // 取り除く前のブレークポイントで停止していたスレッド。もう
+            // 停止する理由が無いので、元の命令から静かに再開する。
+            let mut regs = registers::get_regs(tid)?;
+            if let Some(addr) = self.removed_breakpoint_hit(tid, regs.rip) {
+                regs.rip = addr;
+                registers::set_regs(tid, &regs)?;
+                // 取り除いたときに動作中だった `fork` の子には、まだ
+                // `int3` が残っている。
+                let _ = self.removed_breakpoints[&addr].remove_from(tid);
+                self.resume_or_hold(tid);
+                return Ok(WaitOutcome::Resumed);
+            }
+            if self.clear_stale_watch_hit(tid)? {
+                self.resume_or_hold(tid);
+                return Ok(WaitOutcome::Resumed);
+            }
+        }
+
+        match status {
+            WaitStatus::Exited(tid, code) => {
+                let was_process_leader = Some(tid) != self.pid && self.processes.contains(&tid);
+                self.on_thread_gone(tid);
+                if self.processes.is_empty() || self.threads.is_empty() {
+                    self.mark_exited();
+                    println!("{}", t!("dbg.process_exited", code = code));
+                    return Ok(WaitOutcome::Reported);
                 }
-                WaitStatus::Signaled(tid, sig, _) => {
-                    let was_process_leader = Some(tid) != self.pid && self.processes.contains(&tid);
-                    self.on_thread_gone(tid);
-                    if self.processes.is_empty() || self.threads.is_empty() {
-                        self.mark_exited();
-                        println!("{}", t!("dbg.process_signaled", sig = sig));
-                        return Ok(());
-                    }
-                    if was_process_leader {
-                        println!(
-                            "{}",
-                            t!("dbg.child_process_signaled", pid = tid.as_raw(), sig = sig)
-                        );
-                    }
-                    continue;
+                if was_process_leader {
+                    println!(
+                        "{}",
+                        t!("dbg.child_process_exited", pid = tid.as_raw(), code = code)
+                    );
                 }
-                WaitStatus::Stopped(tid, Signal::SIGTRAP) => {
-                    self.current_tid = Some(tid);
-                    let pid = tid;
-                    if let Some(msg) = self.check_watchpoint_hit()? {
-                        return self.report_watchpoint(msg);
+                return Ok(WaitOutcome::Resumed);
+            }
+            WaitStatus::Signaled(tid, sig, _) => {
+                let was_process_leader = Some(tid) != self.pid && self.processes.contains(&tid);
+                self.on_thread_gone(tid);
+                if self.processes.is_empty() || self.threads.is_empty() {
+                    self.mark_exited();
+                    println!("{}", t!("dbg.process_signaled", sig = sig));
+                    return Ok(WaitOutcome::Reported);
+                }
+                if was_process_leader {
+                    println!(
+                        "{}",
+                        t!("dbg.child_process_signaled", pid = tid.as_raw(), sig = sig)
+                    );
+                }
+                return Ok(WaitOutcome::Resumed);
+            }
+            WaitStatus::Stopped(tid, Signal::SIGTRAP) => {
+                self.current_tid = Some(tid);
+                let pid = tid;
+                if let Some(msg) = self.check_watchpoint_hit()? {
+                    self.report_watchpoint(msg)?;
+                    return Ok(WaitOutcome::Reported);
+                }
+                let mut regs = registers::get_regs(pid)?;
+                let bp_addr = regs.rip.wrapping_sub(1);
+                if self.breakpoints.contains_key(&bp_addr) && !is_single_step_trap(pid) {
+                    regs.rip = bp_addr;
+                    registers::set_regs(pid, &regs)?;
+                    if self.leak.enabled && self.handle_leak_breakpoint(bp_addr)? {
+                        if let Some(msg) = self.step_over_current_breakpoint()? {
+                            self.report_watchpoint(msg)?;
+                            return Ok(WaitOutcome::Reported);
+                        }
+                        if self.exited {
+                            return Ok(WaitOutcome::Reported);
+                        }
+                        ptrace::cont(pid, None)?;
+                        return Ok(WaitOutcome::Resumed);
                     }
-                    let mut regs = registers::get_regs(pid)?;
-                    let bp_addr = regs.rip.wrapping_sub(1);
-                    if self.breakpoints.contains_key(&bp_addr) && !is_single_step_trap(pid) {
-                        regs.rip = bp_addr;
-                        registers::set_regs(pid, &regs)?;
-                        if self.leak.enabled && self.handle_leak_breakpoint(bp_addr)? {
-                            if let Some(msg) = self.step_over_current_breakpoint()? {
-                                return self.report_watchpoint(msg);
-                            }
-                            if self.exited {
-                                return Ok(());
+                    if !self.is_skip_target_reached(bp_addr)?
+                        && (self.is_internal_scope_breakpoint(bp_addr)
+                            || self.is_internal_skip_target(bp_addr)
+                            || self.is_temporary_breakpoint(bp_addr)
+                            || !self.breakpoint_condition_matches(bp_addr)?)
+                    {
+                        // Preserve faults, exits, and watchpoints encountered while
+                        // executing the instruction hidden by a false condition.
+                        let status = self.single_step_raw()?;
+                        if matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP))
+                            && is_single_step_trap(pid)
+                        {
+                            if let Some(msg) = self.check_watchpoint_hit()? {
+                                self.report_watchpoint(msg)?;
+                                return Ok(WaitOutcome::Reported);
                             }
                             ptrace::cont(pid, None)?;
-                            continue;
+                        } else {
+                            return Ok(WaitOutcome::Again(status));
                         }
-                        if !self.is_skip_target_reached(bp_addr)?
-                            && (self.is_internal_scope_breakpoint(bp_addr)
-                                || self.is_internal_skip_target(bp_addr)
-                                || !self.breakpoint_condition_matches(bp_addr)?)
-                        {
-                            // Preserve faults, exits, and watchpoints encountered while
-                            // executing the instruction hidden by a false condition.
-                            let status = self.single_step_raw()?;
-                            if matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP))
-                                && is_single_step_trap(pid)
-                            {
-                                if let Some(msg) = self.check_watchpoint_hit()? {
-                                    return self.report_watchpoint(msg);
-                                }
-                                ptrace::cont(pid, None)?;
-                            } else {
-                                initial_status = Some(status);
-                            }
-                            continue;
-                        }
-                        let sym = self.symbol_at(bp_addr);
-                        println!(
-                            "{}",
-                            t!("dbg.bp_hit", addr = format!("{:#x}", bp_addr), sym = sym)
-                        );
-                        self.show_stop_location(bp_addr);
-                        return Ok(());
-                    } else {
-                        println!(
-                            "{}",
-                            t!("dbg.stopped_sigtrap", rip = format!("{:#x}", regs.rip))
-                        );
-                        return Ok(());
+                        return Ok(WaitOutcome::Resumed);
+                    }
+                    let sym = self.symbol_at(bp_addr);
+                    println!(
+                        "{}",
+                        t!("dbg.bp_hit", addr = format!("{:#x}", bp_addr), sym = sym)
+                    );
+                    self.show_stop_location(bp_addr);
+                    return Ok(WaitOutcome::Reported);
+                } else {
+                    println!(
+                        "{}",
+                        t!("dbg.stopped_sigtrap", rip = format!("{:#x}", regs.rip))
+                    );
+                    return Ok(WaitOutcome::Reported);
+                }
+            }
+            WaitStatus::Stopped(tid, sig) => {
+                self.current_tid = Some(tid);
+                println!("{}", t!("dbg.stopped_signal", sig = sig));
+                // SIGINT (Ctrl-C) による停止は、GDB 同様ユーザーが実行中の
+                // デバッグ対象を一時停止させて状況を見たいという意図が
+                // 明確なため、停止した PC のソース位置(無ければ逆アセンブル)
+                // も併せて表示する。他のシグナル(クラッシュ系等)では
+                // 従来通りシグナル名のみを表示する。
+                if sig == Signal::SIGINT {
+                    if let Ok(regs) = registers::get_regs(tid) {
+                        self.show_stop_location(regs.rip);
                     }
                 }
-                WaitStatus::Stopped(tid, sig) => {
-                    self.current_tid = Some(tid);
-                    println!("{}", t!("dbg.stopped_signal", sig = sig));
-                    // SIGINT (Ctrl-C) による停止は、GDB 同様ユーザーが実行中の
-                    // デバッグ対象を一時停止させて状況を見たいという意図が
-                    // 明確なため、停止した PC のソース位置(無ければ逆アセンブル)
-                    // も併せて表示する。他のシグナル(クラッシュ系等)では
-                    // 従来通りシグナル名のみを表示する。
-                    if sig == Signal::SIGINT {
-                        if let Ok(regs) = registers::get_regs(tid) {
-                            self.show_stop_location(regs.rip);
-                        }
-                    }
-                    return Ok(());
-                }
-                other => {
-                    println!("{}", t!("dbg.unexpected_wait", other = other : {:?}));
-                    return Ok(());
-                }
+                return Ok(WaitOutcome::Reported);
+            }
+            other => {
+                println!("{}", t!("dbg.unexpected_wait", other = other : {:?}));
+                return Ok(WaitOutcome::Reported);
             }
         }
     }

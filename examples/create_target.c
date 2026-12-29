@@ -3,6 +3,7 @@
  * 動き出すことを確認するためのテスト対象。
  */
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -45,8 +46,52 @@ int processes(void) {
     return WEXITSTATUS(status);
 }
 
+/* 相手のスレッドが指定されていれば、その終了を待つ。 */
+void wait_for(pthread_t *other) {
+    if (other)
+        pthread_join(*other, NULL);
+}
+
+void visit(pthread_t *other) {
+    wait_for(other); /* shared call */
+    count++;
+}
+
+/* メインスレッドが `wait_for` で待っている間に、同じ行を通る。 */
+void *visitor(void *arg) {
+    int i;
+    usleep(300000);
+    for (i = 0; i < 3; i++)
+        visit(NULL);
+    return arg;
+}
+
+int shared(void) {
+    pthread_t thread;
+    pthread_create(&thread, NULL, visitor, NULL);
+    visit(&thread);
+    return count;
+}
+
+void *raiser(void *arg) {
+    usleep(100000);
+    pthread_kill(pthread_self(), SIGUSR1);
+    return arg;
+}
+
+int signals(void) {
+    pthread_t thread;
+    pthread_create(&thread, NULL, raiser, NULL);
+    pthread_join(thread, NULL); /* join raiser */
+    return 6;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "fork"))
         return processes();
+    if (argc > 1 && !strcmp(argv[1], "shared"))
+        return shared();
+    if (argc > 1 && !strcmp(argv[1], "signal"))
+        return signals();
     return threads();
 }

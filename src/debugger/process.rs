@@ -264,6 +264,22 @@ impl Debugger {
         }
     }
 
+    /// `tid` を次の停止まで進めて待つ。`resume_and_wait` と違い、長く待つ間に
+    /// 別のスレッドがブレークポイントなどで停止したら、それを報告して `None` を
+    /// 返す(`tid` は動いたままになる)。`tid` が `pthread_join` などで、その
+    /// スレッドを待っていることがあるため。
+    pub(super) fn resume_until_stop(&mut self, tid: Pid) -> Result<Option<WaitStatus>> {
+        loop {
+            ptrace::cont(tid, None)?;
+            let Some(status) = self.wait_for_thread_or_other_stop(tid, true)? else {
+                return Ok(None);
+            };
+            if !self.take_pause_stop(status) && !self.adopt_new_thread(status) {
+                return Ok(Some(status));
+            }
+        }
+    }
+
     /// `status` が新しいスレッド/プロセスの作成を知らせる停止なら、それを登録
     /// して動かし、`true` を返す(呼び出し元は、作成した側を再開すること)。
     ///
@@ -361,10 +377,24 @@ impl Debugger {
     /// 回収するまで `waitpid` で受け取れない。メインスレッドだけを待つと
     /// 固まるため、終了したスレッドを回収しながら待つ。
     fn wait_for_thread(&mut self, tid: Pid) -> Result<WaitStatus> {
+        let status = self.wait_for_thread_or_other_stop(tid, false)?;
+        status.ok_or_else(|| anyhow!("{}", t!("dbg.not_running")))
+    }
+
+    /// `wait_for_thread` の本体。`report_others` なら、すぐに終わらないときは
+    /// 他のスレッドの停止も処理し、報告した場合は `None` を返す。すぐに終わる
+    /// 間は報告しないので、別のスレッドが既に停止していても、短い呼び出しは
+    /// 中断せずにまたげる。
+    fn wait_for_thread_or_other_stop(
+        &mut self,
+        tid: Pid,
+        report_others: bool,
+    ) -> Result<Option<WaitStatus>> {
         const SPINS: u32 = 100;
         const LIFTED_LIMIT: Duration = Duration::from_millis(200);
+        const REPORT_AFTER: Duration = Duration::from_millis(500);
         if self.threads.len() <= 1 {
-            return Ok(waitpid(tid, None)?);
+            return Ok(Some(waitpid(tid, None)?));
         }
         // 1命令だけ実行するためにブレークポイントを外している間は、他のスレッドが
         // 停止せずに通り抜けないよう、新しく動かさない。ただし、その命令が
@@ -372,10 +402,11 @@ impl Debugger {
         let lifted = self.breakpoints.values().any(|bp| !bp.enabled);
         let start = Instant::now();
         let mut tries = 0;
+        let mut last_passed = start;
         loop {
             match waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))? {
                 WaitStatus::StillAlive => {}
-                status => return Ok(status),
+                status => return Ok(Some(status)),
             }
             // 1命令の実行はすぐに終わるため、しばらくは間を置かずに調べる。
             tries += 1;
@@ -386,9 +417,56 @@ impl Debugger {
                         self.reap_other_thread(other);
                     }
                 }
+                if report_others
+                    && self.locked_tid.is_none()
+                    && start.elapsed() > REPORT_AFTER
+                    && self.report_other_stops(tid, &mut last_passed)?
+                {
+                    return Ok(None);
+                }
                 std::thread::sleep(Duration::from_micros(200));
             }
         }
+    }
+
+    /// `focus` 以外のスレッドの停止を順に処理する。1つでも報告したら `true` を
+    /// 返す(残りは消費せず、次の `continue` が報告する)。
+    ///
+    /// `focus` のための一時ブレークポイントに達したスレッドは、通り過ぎさせる
+    /// 間だけ `int3` を外すことになる。その間に `focus` が通り抜けないよう、
+    /// `last_passed` から一定の時間を空けて、1つずつ処理する。
+    fn report_other_stops(&mut self, focus: Pid, last_passed: &mut Instant) -> Result<bool> {
+        const PASS_INTERVAL: Duration = Duration::from_millis(200);
+        let peek = WaitPidFlag::WSTOPPED
+            | WaitPidFlag::WNOHANG
+            | WaitPidFlag::WNOWAIT
+            | WaitPidFlag::__WALL;
+        for other in self.threads.iter().copied().collect::<Vec<_>>() {
+            if other == focus {
+                continue;
+            }
+            // 作成の通知などは `service_internal_stop` が処理する。
+            let Ok(WaitStatus::PtraceEvent(_, signal, 0)) = waitid(Id::Pid(other), peek) else {
+                continue;
+            };
+            if signal == Signal::SIGTRAP && self.is_at_temporary_breakpoint(other) {
+                if last_passed.elapsed() < PASS_INTERVAL {
+                    continue;
+                }
+                *last_passed = Instant::now();
+            }
+            if self.report_other_stop(other)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_at_temporary_breakpoint(&self, tid: Pid) -> bool {
+        registers::get_regs(tid).is_ok_and(|regs| {
+            let addr = regs.rip.wrapping_sub(1);
+            self.breakpoints.contains_key(&addr) && self.is_temporary_breakpoint(addr)
+        })
     }
 
     /// 停止中のはずのフォーカス中のスレッドが、外部からの `SIGKILL` や、別の
