@@ -695,6 +695,7 @@ impl Debugger {
         self.processes.remove(&tid);
         self.replaced_threads.remove(&tid);
         self.pending_pause_stop.remove(&tid);
+        self.pending_initial_stop.remove(&tid);
         self.pending_signals.remove(&tid);
         if self.current_tid == Some(tid) {
             self.current_tid = self.threads.iter().next().copied();
