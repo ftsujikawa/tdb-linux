@@ -713,3 +713,41 @@ fn watchpoint_and_signal_in_the_joined_thread_are_reported_by_next() {
     session.send(&["quit"]);
     session.finish();
 }
+
+/// TC-THR-23: 新しく作ったスレッドの初回停止がまだ処理されていないうちに
+/// `lock` して `unlock` すると、そのスレッドのブレークポイントで止まり、
+/// クラッシュせずに最後まで実行できる。初回停止を先に受け取らずに再開すると、
+/// ブレークポイントの停止を初回停止と取り違えて `rip` を戻さずに再開し、
+/// SIGSEGV になっていた。
+#[test]
+fn unlock_before_new_thread_first_stop_keeps_breakpoint_trap() {
+    let target = build_example("lock_target", "lock_target.c", &["-pthread"]);
+    let create = include_str!("../examples/lock_target.c")
+        .lines()
+        .position(|line| line.contains("pthread_create(&threads[i]"))
+        .expect("create line should exist")
+        + 1;
+    // 1回の実行は確実ではないため、別々の実行を3回繰り返す。
+    for _ in 0..3 {
+        let mut session = Session::spawn(&target, &[]);
+        session.send(&[
+            "break worker",
+            &format!("break lock_target.c:{create}"),
+            "run",
+            "continue",
+            "continue",
+            "lock 2",
+            "unlock",
+            "continue",
+            "continue",
+            "continue",
+            "continue",
+            "continue",
+            "quit",
+        ]);
+        let out = session.finish();
+        assert_not_contains(&out, "SIGSEGV");
+        assert_contains(&out, "<worker>");
+        assert_contains(&out, "プロセスは終了しました (code=0)");
+    }
+}
