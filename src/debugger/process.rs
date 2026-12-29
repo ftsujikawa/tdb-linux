@@ -1233,4 +1233,46 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn settle_initial_stop_times_out_while_thread_keeps_running() {
+        let output = Command::new("mktemp").arg("-d").output().unwrap();
+        assert!(output.status.success());
+        let dir = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+        let target = dir.join("sleeper");
+        let source = dir.join("sleeper.c");
+        fs::write(
+            &source,
+            "#include <unistd.h>\nint main(void) { sleep(3); return 0; }\n",
+        )
+        .unwrap();
+        let status = Command::new("gcc")
+            .args(["-g", "-O0", "-o"])
+            .arg(&target)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut dbg = Debugger::new(target.clone(), Vec::new()).unwrap();
+        dbg.start().unwrap();
+        let tid = dbg.pid().unwrap();
+        // 初回停止がまだ届いていない扱いにして、動いているスレッドを再開する。
+        // 動いているスレッドは停止を報告しないので、待ちはタイムアウトする。
+        dbg.pending_initial_stop.insert(tid);
+        nix::sys::ptrace::cont(tid, None).unwrap();
+        let started = Instant::now();
+        let result = dbg.settle_initial_stop(tid);
+        let elapsed = started.elapsed();
+        // タイムアウトした初回停止は、まだ未処理のまま残す。
+        let still_pending = dbg.pending_initial_stop.contains(&tid);
+        if dbg.is_running() {
+            dbg.kill().unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(result, Err(Errno::ETIMEDOUT));
+        assert!(elapsed >= Duration::from_secs(1), "waited only {elapsed:?}");
+        assert!(still_pending);
+    }
 }
