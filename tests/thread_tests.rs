@@ -521,3 +521,105 @@ fn invalid_thread_numbers_are_reported_in_every_process_state() {
     assert_count(&out, "使い方: lock <スレッド番号>", 3);
     assert_contains(&out, "プロセスは終了しました (code=0)");
 }
+
+/// `create_target.c` で `marker` を含む行の番号。
+fn create_target_line(marker: &str) -> usize {
+    include_str!("../examples/create_target.c")
+        .lines()
+        .position(|line| line.contains(marker))
+        .expect("marker line should exist")
+        + 1
+}
+
+/// `create_target.c` を起動し、`marker` の行で停止する。
+fn stop_in_create_target(args: &[&str], marker: &str) -> Session {
+    let target = build_example("create_target", "create_target.c", &["-pthread"]);
+    let mut session = Session::spawn(&target, args);
+    let breakpoint = format!("break create_target.c:{}", create_target_line(marker));
+    session.send(&[&breakpoint, "run", "continue"]);
+    assert_contains(&session.sync(), "ブレークポイントで停止:");
+    session
+}
+
+fn output_of(session: &mut Session, commands: &[&str]) -> String {
+    let start = session.sync().len();
+    session.send(commands);
+    session.sync()[start..].to_string()
+}
+
+/// TC-THR-16: `pthread_create` と `pthread_join` を `step`/`next` で1行ずつ
+/// またげる。新しいスレッドはすぐに動き出し、別のスレッドがさらに作った
+/// スレッドを待つ場合も固まらない。
+#[test]
+fn stepping_over_thread_creation_and_join_stops_at_each_line() {
+    let first = create_target_line("/* first line */");
+    for command in ["step", "next"] {
+        let mut session = stop_in_create_target(&[], "/* first line */");
+        for line in first + 1..=first + 4 {
+            let out = output_of(&mut session, &[command]);
+            assert_contains(&out, &format!("create_target.c:{line}\n"));
+            assert_contains(&out, &format!("\n> {line:>3}\t"));
+            assert_not_contains(&out, "予期しない wait 状態");
+        }
+        // 2つのワーカーがどちらも動き終えている。
+        let out = output_of(&mut session, &["continue"]);
+        assert_contains(&out, "プロセスは終了しました (code=2)");
+        session.send(&["quit"]);
+        session.finish();
+    }
+}
+
+/// TC-THR-17: `fork` と `system` を `next` でまたげる。子は `next` の一時
+/// ブレークポイントで停止せずに終了し、それを待つ親も固まらない。
+#[test]
+fn next_over_fork_and_system_lets_the_children_run() {
+    let mut session = stop_in_create_target(&["fork"], "/* first line of processes */");
+    let out = output_of(&mut session, &["next"]);
+    let line = create_target_line("if (child == 0)");
+    assert_contains(&out, &format!("create_target.c:{line}\n"));
+
+    // SIGCHLD でも停止するため、`next` の回数は決まらない。
+    let mut out = String::new();
+    for _ in 0..60 {
+        out = output_of(&mut session, &["next"]);
+        if session.sync().contains("が終了しました (code=4)") {
+            break;
+        }
+    }
+    assert_contains(&out, "が終了しました (code=4)");
+    assert_count(&session.sync(), "が終了しました (code=3)", 1);
+    session.send(&["continue", "continue"]);
+    session.wait_for("プロセスは終了しました (code=4)", Duration::from_secs(10));
+    session.send(&["quit"]);
+    let out = session.finish();
+    assert_not_contains(&out, "PtraceEvent");
+    assert_not_contains(&out, "停止 (SIGTRAP)");
+}
+
+/// TC-THR-18: `lock` 中に `next` で作ったスレッドは止めたままにし、`unlock`
+/// すると動き出す。
+#[test]
+fn thread_created_by_next_while_locked_waits_for_unlock() {
+    let mut session = stop_in_create_target(&[], "/* first line */");
+    let out = output_of(&mut session, &["lock 1", "next", "info threads"]);
+    let line = create_target_line("/* first line */") + 1;
+    assert_contains(&out, &format!("\n> {line:>3}\t"));
+    let listed = out
+        .lines()
+        .filter(|line| line.contains(": "))
+        .collect::<Vec<_>>();
+    // 停止しているので、位置が `?` にならない。
+    assert!(
+        listed
+            .iter()
+            .any(|line| line.starts_with("  2: ") && !line.contains("(?)")),
+        "{out}"
+    );
+
+    let out = output_of(&mut session, &["unlock", "next"]);
+    assert_contains(&out, &format!("create_target.c:{}\n", line + 1));
+    session.send(&["continue"]);
+    session.wait_for("プロセスは終了しました (code=2)", Duration::from_secs(10));
+    session.send(&["quit"]);
+    session.finish();
+}

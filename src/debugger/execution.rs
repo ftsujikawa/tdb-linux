@@ -630,19 +630,10 @@ impl Debugger {
                 None => waitpid(None, Some(WaitPidFlag::__WALL))?,
             };
 
-            if let WaitStatus::PtraceEvent(parent_tid, Signal::SIGTRAP, event) = status {
-                if event == libc::PTRACE_EVENT_CLONE {
-                    if let Ok(new_tid_raw) = ptrace::getevent(parent_tid) {
-                        self.register_thread(Pid::from_raw(new_tid_raw as i32));
-                    }
-                } else if event == libc::PTRACE_EVENT_FORK || event == libc::PTRACE_EVENT_VFORK {
-                    if let Ok(new_pid_raw) = ptrace::getevent(parent_tid) {
-                        let new_pid = Pid::from_raw(new_pid_raw as i32);
-                        self.processes.insert(new_pid);
-                        self.register_thread(new_pid);
-                    }
-                }
-                self.resume_or_hold(parent_tid);
+            if let WaitStatus::PtraceEvent(creator, Signal::SIGTRAP, _) = status {
+                // 初回停止は、このループが受け取ったときに処理する。
+                self.register_created_thread(status);
+                self.resume_or_hold(creator);
                 continue;
             }
 

@@ -7,6 +7,7 @@
 /examples/fork_target
 /examples/fork_running_target
 /examples/termination_target
+/examples/create_target
 /examples/leak_target
 /examples/break_target
 /examples/orphan_target

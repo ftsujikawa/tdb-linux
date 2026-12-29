@@ -365,9 +365,12 @@ right = 2
     `quit`/`kill` がハングしうる)。
   - 既知の制限: `step`/`next`/`nexti`/`up` や `finish_undebugged_frame`
     (デバッグ情報のない関数から戻る際の内部処理)は、`continue` 経由の
-    `wait_and_report` とは別の、特定のスレッド単体を対象にした素朴な
-    `waitpid` を使っているため、これらの実行中に新しいスレッドが作られても
-    検出されない(次の `continue` で検出される)。`info threads` で
+    `wait_and_report` とは別に、フォーカス中のスレッドだけを待つ。その間も、
+    新しく作られたスレッドやプロセスは検出してすぐに動かすので、
+    `pthread_create`/`pthread_join` や `fork`/`system` の行もまたげる。
+    ただし、別のスレッドがブレークポイント等で停止しても報告せず、
+    そのスレッドを待つ `pthread_join` などを `next` でまたぐと戻らなくなる
+    (`continue` を使う)。`info threads` で
     バックグラウンド動作中(ptrace 停止していない)のスレッドの現在位置は
     レジスタが読めないため `?` と表示する。
   - `lock <n>`/`unlock`(GDB の `set scheduler-locking on/off` 相当)は、
@@ -669,8 +672,9 @@ right = 2
   発火に応じて自動的にフォーカスが切り替わる程度の対応で、GDB の
   all-stop のように発火時に他の全スレッドを強制停止させることはしない
   (フォーカス外のスレッドはバックグラウンドで動き続ける)。また
-  `step`/`next`/`nexti`/`up` の実行中に新しく作られたスレッドは、その
-  実行が終わって次の `continue` を待つまで検出されない。`lock <n>`/
+  `step`/`next` の実行中は、別のスレッドがブレークポイント等で停止しても
+  報告しない(次の `continue` で報告する)。そのスレッドの終了を待つ行を
+  またごうとすると戻らなくなるので、`continue` を使う。`lock <n>`/
   `unlock`(scheduler-locking 相当)も、スレッド生成直後の極めて早い
   タイミングが重なると稀にロック対象スレッドの再開が `SIGSEGV` に
   なることがある(概ね1%未満)。詳細は「実装の要点」のスレッド対応の項を

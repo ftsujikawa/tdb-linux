@@ -491,6 +491,14 @@ impl Debugger {
         self.is_watch_scope_end(addr) && !self.bp_ids.values().any(|&a| a == addr)
     }
 
+    /// `next`/`nexti`/`up` などが戻り先に置いた、一時的なものかどうか。
+    pub(super) fn is_temporary_breakpoint(&self, addr: u64) -> bool {
+        !self.is_watch_scope_end(addr)
+            && !self.bp_ids.values().any(|&a| a == addr)
+            && !self.leak.entries.contains_key(&addr)
+            && !self.leak.pending.contains_key(&addr)
+    }
+
     /// ハードウェアウォッチポイントを設置する (`watch` コマンド)。`addr` は
     /// `len` (1/2/4/8) バイト境界に整列している必要がある(x86-64 のデバッグ
     /// レジスタの制約)。DR0-DR3 の空きスロットを探して使うため、最大4つまで。

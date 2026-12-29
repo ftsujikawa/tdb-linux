@@ -212,8 +212,10 @@ impl Debugger {
     pub(super) fn prepare_new_thread(&self, tid: Pid) {
         let _ = self.sync_watchpoints(tid);
         if Self::process_of(tid) == Some(tid) {
-            for bp in self.breakpoints.values().filter(|bp| bp.enabled) {
-                let _ = bp.install_in(tid);
+            for (&addr, bp) in &self.breakpoints {
+                if bp.enabled && !self.is_temporary_breakpoint(addr) {
+                    let _ = bp.install_in(tid);
+                }
             }
         }
     }
@@ -256,22 +258,119 @@ impl Debugger {
                 ptrace::cont(tid, None)?;
             }
             let status = self.wait_for_thread(tid)?;
-            if !self.take_pause_stop(status) {
+            if !self.take_pause_stop(status) && !self.adopt_new_thread(status) {
                 return Ok(status);
             }
         }
     }
 
-    /// スレッド `tid` の停止か終了を待つ。
+    /// `status` が新しいスレッド/プロセスの作成を知らせる停止なら、それを登録
+    /// して動かし、`true` を返す(呼び出し元は、作成した側を再開すること)。
+    ///
+    /// 初回停止はすぐに届く。ここで動かしておかないと、作成した側が先に
+    /// 停止したときに、新しいスレッドが次の `continue` まで動かない。
+    fn adopt_new_thread(&mut self, status: WaitStatus) -> bool {
+        const TIMEOUT: Duration = Duration::from_secs(1);
+        let Some((new_tid, event)) = self.register_created_thread(status) else {
+            return false;
+        };
+        let deadline = Instant::now() + TIMEOUT;
+        while self.pending_initial_stop.contains(&new_tid)
+            && !Self::is_thread_dead(new_tid)
+            && Instant::now() < deadline
+        {
+            // メモリを書き換えてから再開するため、先に停止を確かめる。
+            if registers::get_regs(new_tid).is_err() {
+                std::thread::sleep(Duration::from_micros(50));
+                continue;
+            }
+            if event == libc::PTRACE_EVENT_FORK {
+                self.remove_temporary_breakpoints_from(new_tid);
+            }
+            self.service_internal_stop(new_tid);
+        }
+        true
+    }
+
+    /// `status` が新しいスレッド/プロセスの作成を知らせる停止なら、登録して
+    /// tid とイベントの種類を返す。
+    pub(super) fn register_created_thread(&mut self, status: WaitStatus) -> Option<(Pid, i32)> {
+        let WaitStatus::PtraceEvent(creator, Signal::SIGTRAP, event) = status else {
+            return None;
+        };
+        let is_process = matches!(event, libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK);
+        if !is_process && event != libc::PTRACE_EVENT_CLONE {
+            return None;
+        }
+        let new_tid = Pid::from_raw(ptrace::getevent(creator).ok()? as i32);
+        if is_process {
+            self.processes.insert(new_tid);
+        }
+        self.register_thread(new_tid);
+        Some((new_tid, event))
+    }
+
+    /// `fork` の子にコピーされた、`next` などの一時ブレークポイントを取り除く。
+    /// 作成した側のスレッドのためのものなので、子では停止する必要が無い。
+    fn remove_temporary_breakpoints_from(&self, tid: Pid) {
+        for (&addr, bp) in &self.breakpoints {
+            if bp.enabled && self.is_temporary_breakpoint(addr) {
+                let _ = bp.remove_from(tid);
+            }
+        }
+    }
+
+    /// フォーカス中でないスレッド `tid` が、ユーザーに報告する必要のない理由
+    /// (スレッドの作成・初回停止・`with_thread_paused` の停止・`execve`)で
+    /// 停止していれば、処理して再開し、`true` を返す。それ以外の停止は消費
+    /// せず、後で `wait_and_report` が報告する。
+    fn service_internal_stop(&mut self, tid: Pid) -> bool {
+        let peek = WaitPidFlag::WSTOPPED
+            | WaitPidFlag::WNOHANG
+            | WaitPidFlag::WNOWAIT
+            | WaitPidFlag::__WALL;
+        let Ok(WaitStatus::PtraceEvent(_, signal, event)) = waitid(Id::Pid(tid), peek) else {
+            return false;
+        };
+        let is_initial = self.pending_initial_stop.contains(&tid);
+        let is_pause = signal == Signal::SIGSTOP && self.pending_pause_stop.contains(&tid);
+        let is_exec = event == 0 && signal == Signal::SIGTRAP && is_exec_trap(tid);
+        if event == 0 && !is_initial && !is_pause && !is_exec {
+            return false;
+        }
+        let Ok(status) = waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) else {
+            return false;
+        };
+        if event != 0 {
+            self.adopt_new_thread(status);
+        } else if is_initial || is_pause {
+            self.pending_initial_stop.remove(&tid);
+            if is_pause {
+                self.pending_pause_stop.remove(&tid);
+            }
+            self.prepare_new_thread(tid);
+        }
+        self.resume_or_hold(tid);
+        true
+    }
+
+    /// スレッド `tid` の停止か終了を待つ。その間も、他のスレッドが作った
+    /// 新しいスレッドなどは動かす(`tid` がそれを待っていることがある)。
     ///
     /// プロセスが終了しても、メインスレッドの終了は、他のスレッドをすべて
     /// 回収するまで `waitpid` で受け取れない。メインスレッドだけを待つと
     /// 固まるため、終了したスレッドを回収しながら待つ。
     fn wait_for_thread(&mut self, tid: Pid) -> Result<WaitStatus> {
         const SPINS: u32 = 100;
+        const LIFTED_LIMIT: Duration = Duration::from_millis(200);
         if self.threads.len() <= 1 {
             return Ok(waitpid(tid, None)?);
         }
+        // 1命令だけ実行するためにブレークポイントを外している間は、他のスレッドが
+        // 停止せずに通り抜けないよう、新しく動かさない。ただし、その命令が
+        // 他のスレッドを待つシステムコールなら、いつまでも終わらない。
+        let lifted = self.breakpoints.values().any(|bp| !bp.enabled);
+        let start = Instant::now();
         let mut tries = 0;
         loop {
             match waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))? {
@@ -281,15 +380,10 @@ impl Debugger {
             // 1命令の実行はすぐに終わるため、しばらくは間を置かずに調べる。
             tries += 1;
             if tries > SPINS {
-                if tries == SPINS + 1 && Self::process_of(tid) != Some(tid) {
-                    // メインスレッド以外の終了は、そのまま受け取れる。
-                    return Ok(waitpid(tid, None)?);
-                }
-                if Self::is_thread_dead(tid) {
-                    for other in self.threads_of_process(tid) {
-                        if other != tid {
-                            self.reap_dead_thread(other);
-                        }
+                let may_resume = !lifted || start.elapsed() > LIFTED_LIMIT;
+                for other in self.threads.iter().copied().collect::<Vec<_>>() {
+                    if other != tid && !(may_resume && self.service_internal_stop(other)) {
+                        self.reap_other_thread(other);
                     }
                 }
                 std::thread::sleep(Duration::from_micros(200));
@@ -329,14 +423,8 @@ impl Debugger {
             self.mark_exited();
         }
         let is_child = !all_gone && Some(process) != self.pid;
-        let pid = process.as_raw();
         match end {
-            Some(WaitStatus::Exited(_, code)) if is_child => {
-                println!("{}", t!("dbg.child_process_exited", pid = pid, code = code));
-            }
-            Some(WaitStatus::Signaled(_, sig, _)) if is_child => {
-                println!("{}", t!("dbg.child_process_signaled", pid = pid, sig = sig));
-            }
+            Some(status) if is_child => Self::report_child_end(process, status),
             Some(WaitStatus::Exited(_, code)) => {
                 println!("{}", t!("dbg.process_exited", code = code));
             }
@@ -363,6 +451,31 @@ impl Debugger {
                 self.on_thread_gone(tid);
                 result.ok()
             }
+        }
+    }
+
+    /// フォーカス中でないスレッド `tid` が終了していれば回収し、`fork` の子の
+    /// 終了なら報告する。回収するまで、親の `waitpid` は子の終了を受け取れない。
+    fn reap_other_thread(&mut self, tid: Pid) {
+        let is_child = Some(tid) != self.pid && self.processes.contains(&tid);
+        let status = self.reap_dead_thread(tid);
+        if is_child {
+            if let Some(status) = status {
+                Self::report_child_end(tid, status);
+            }
+        }
+    }
+
+    pub(super) fn report_child_end(pid: Pid, status: WaitStatus) {
+        let pid = pid.as_raw();
+        match status {
+            WaitStatus::Exited(_, code) => {
+                println!("{}", t!("dbg.child_process_exited", pid = pid, code = code));
+            }
+            WaitStatus::Signaled(_, sig, _) => {
+                println!("{}", t!("dbg.child_process_signaled", pid = pid, sig = sig));
+            }
+            _ => {}
         }
     }
 
@@ -843,6 +956,16 @@ impl Debugger {
     pub fn entry(&self) -> u64 {
         self.runtime_addr(self.elf.entry)
     }
+}
+
+/// `execve` の完了を知らせる `SIGTRAP`(カーネルがプロセス自身の名前で送る)に
+/// よる停止かどうか。
+fn is_exec_trap(tid: Pid) -> bool {
+    ptrace::getsiginfo(tid).is_ok_and(|info| {
+        info.si_signo == libc::SIGTRAP
+            && info.si_code == libc::SI_USER
+            && unsafe { info.si_pid() } == tid.as_raw()
+    })
 }
 
 #[cfg(test)]
