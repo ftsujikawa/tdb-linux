@@ -783,3 +783,35 @@ fn continue_after_switching_focus_resumes_other_reported_threads() {
     assert_not_contains(&out, "SIGSEGV");
     assert_contains(&out, "プロセスは終了しました (code=0)");
 }
+
+/// TC-THR-25: `next` で報告した停止のスレッドも、報告済みとして扱う。
+/// フォーカスを移した後の `continue` でそのスレッドを再開しないと、
+/// そのスレッドを待つスレッドが固まる(`lock_target` のバリアで待ち続ける)。
+#[test]
+fn continue_resumes_thread_whose_stop_was_reported_by_next() {
+    let target = build_example("lock_target", "lock_target.c", &["-pthread"]);
+    let join = include_str!("../examples/lock_target.c")
+        .lines()
+        .position(|line| line.contains("pthread_join(threads[i]"))
+        .expect("join line should exist")
+        + 1;
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&[
+        "break worker",
+        &format!("break lock_target.c:{join}"),
+        "run",
+        "continue",
+        "thread 2",
+        "next",
+        "thread 1",
+        "delete 1",
+        "delete 2",
+        "continue",
+        "continue",
+        "continue",
+        "quit",
+    ]);
+    let out = session.finish();
+    assert_not_contains(&out, "SIGSEGV");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}

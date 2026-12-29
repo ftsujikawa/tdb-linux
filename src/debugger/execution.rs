@@ -428,6 +428,12 @@ impl Debugger {
     /// ステップインする。デバッグ情報の無い関数(共有ライブラリ等)に入った
     /// 場合は、戻りアドレスまで実行してから行単位のステップを続ける。
     pub fn step_line(&mut self) -> Result<()> {
+        let result = self.step_line_inner();
+        self.note_reported_stop();
+        result
+    }
+
+    fn step_line_inner(&mut self) -> Result<()> {
         self.pid()?;
         let pid = self.pid()?;
         let start_line = {
@@ -485,6 +491,12 @@ impl Debugger {
     /// `call` 命令に差しかかった場合は呼び出し先には入らず、戻りアドレスに
     /// 一時ブレークポイントを置いて `continue` することで丸ごと実行する)。
     pub fn next_line(&mut self) -> Result<()> {
+        let result = self.next_line_inner();
+        self.note_reported_stop();
+        result
+    }
+
+    fn next_line_inner(&mut self) -> Result<()> {
         self.pid()?;
         let pid = self.pid()?;
         let start_line = {
@@ -801,7 +813,7 @@ impl Debugger {
 
     /// 利用者に報告した停止のスレッド(フォーカス中)を記録する。
     fn note_reported_stop(&mut self) {
-        if let Some(tid) = self.current_tid {
+        if let Some(tid) = self.current_tid.filter(|tid| self.threads.contains(tid)) {
             self.reported_stops.insert(tid);
         }
     }
