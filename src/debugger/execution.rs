@@ -130,6 +130,7 @@ impl Debugger {
         if self.leak.enabled {
             self.ensure_leak_breakpoints_installed();
         }
+        self.resume_other_stopped_threads();
         let pid = self.pid()?;
         self.resume(pid, false)?;
         let result = self.wait_and_report(None);
@@ -137,6 +138,29 @@ impl Debugger {
             self.uninstall_leak_breakpoints();
         }
         result
+    }
+
+    /// `continue` のとき、報告済みでフォーカス外に停止しているスレッドも再開
+    /// する(GDB と同様)。報告していない保留中の停止は、報告されるまで残す。
+    /// 停止していたのが `int3` の直後なら、`release_held_thread` が1命令
+    /// 踏み越えてから再開する。`lock` 中は、ロック対象だけを動かす。
+    fn resume_other_stopped_threads(&mut self) {
+        if self.locked_tid.is_some() {
+            return;
+        }
+        let others: Vec<Pid> = self
+            .reported_stops
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                Some(tid) != self.current_tid
+                    && self.threads.contains(&tid)
+                    && !Self::is_thread_running(tid)
+            })
+            .collect();
+        for tid in others {
+            self.release_held_thread(tid);
+        }
     }
 
     pub fn stepi(&mut self) -> Result<()> {
@@ -765,10 +789,20 @@ impl Debugger {
                 None => self.wait_status(None, WaitPidFlag::__WALL)?,
             };
             match self.handle_wait_status(status)? {
-                WaitOutcome::Reported => return Ok(()),
+                WaitOutcome::Reported => {
+                    self.note_reported_stop();
+                    return Ok(());
+                }
                 WaitOutcome::Resumed => {}
                 WaitOutcome::Again(status) => initial_status = Some(status),
             }
+        }
+    }
+
+    /// 利用者に報告した停止のスレッド(フォーカス中)を記録する。
+    fn note_reported_stop(&mut self) {
+        if let Some(tid) = self.current_tid {
+            self.reported_stops.insert(tid);
         }
     }
 
@@ -785,7 +819,10 @@ impl Debugger {
         }
         loop {
             match self.handle_wait_status(status)? {
-                WaitOutcome::Reported => return Ok(true),
+                WaitOutcome::Reported => {
+                    self.note_reported_stop();
+                    return Ok(true);
+                }
                 WaitOutcome::Resumed => break,
                 WaitOutcome::Again(next) => status = next,
             }

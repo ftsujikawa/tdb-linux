@@ -82,7 +82,7 @@ z = 3
 | `thread apply all <コマンド>` | | 既知の全スレッド(`fork(2)` 由来の別プロセスのスレッドも含む)へ順にフォーカスを切り替えながら指定コマンドを実行する(例: `thread apply all backtrace`) |
 | `lock <n>` | | スレッド n だけを実行させ、他のスレッドを停止させる(GDB の `set scheduler-locking on` 相当。`<n>` は `info threads` の番号・括弧内の tid のどちらでも指定可) |
 | `unlock` | | `lock` によるスレッド実行制限を解除し、他のスレッドも再開する |
-| `continue` | `c` | 実行を再開 |
+| `continue` | `c` | 実行を再開(フォーカス外で報告済みのまま停止しているスレッドも再開する。`lock` 中はロック対象だけ) |
 | `signal 0` | | 停止の原因になったシグナルを対象に渡さずに、実行を再開 |
 | `signal <シグナル>` | | 指定したシグナルを対象に渡して、実行を再開(例: `signal SIGUSR1`) |
 | `handle <シグナル> <動作>...` | | シグナルを受けたときの動作を変更(`stop`/`nostop`・`print`/`noprint`・`pass`/`nopass`) |

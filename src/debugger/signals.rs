@@ -84,6 +84,7 @@ impl Debugger {
         let result = unsafe { libc::ptrace(request, tid.as_raw(), 0, signal as libc::c_long) };
         Errno::result(result)?;
         self.pending_signals.remove(&tid);
+        self.reported_stops.remove(&tid);
         Ok(())
     }
 

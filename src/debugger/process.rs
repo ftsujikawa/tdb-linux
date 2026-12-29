@@ -696,6 +696,7 @@ impl Debugger {
         self.replaced_threads.remove(&tid);
         self.pending_pause_stop.remove(&tid);
         self.pending_initial_stop.remove(&tid);
+        self.reported_stops.remove(&tid);
         self.pending_signals.remove(&tid);
         if self.current_tid == Some(tid) {
             self.current_tid = self.threads.iter().next().copied();
@@ -717,7 +718,7 @@ impl Debugger {
     /// 戻したうえでブレークポイントを一時無効化し、シングルステップで
     /// 踏み越えてから再度有効化してから再開する
     /// (`step_over_current_breakpoint` の他スレッド版)。
-    fn release_held_thread(&mut self, tid: Pid) {
+    pub(super) fn release_held_thread(&mut self, tid: Pid) {
         if self.replaced_threads.contains(&tid) {
             // 置き換わったプログラムには、元のブレークポイントを書き戻さない。
             let _ = self.resume(tid, false);
@@ -965,6 +966,7 @@ impl Debugger {
         self.thread_ids.clear();
         self.next_thread_id = 1;
         self.pending_initial_stop.clear();
+        self.reported_stops.clear();
         self.pending_pause_stop.clear();
         self.pending_signals.clear();
         self.locked_tid = None;
@@ -1146,6 +1148,7 @@ impl Debugger {
         self.threads.clear();
         self.thread_ids.clear();
         self.pending_initial_stop.clear();
+        self.reported_stops.clear();
         self.pending_pause_stop.clear();
         self.pending_signals.clear();
         self.locked_tid = None;

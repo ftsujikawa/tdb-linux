@@ -110,6 +110,9 @@ pub struct Debugger {
     /// 「このスレッドについて最初に受け取った `Stopped` イベントかどうか」
     /// で判定し、該当すれば無条件に `continue` して読み飛ばす。
     pending_initial_stop: HashSet<Pid>,
+    /// 利用者に停止を報告済みで、今も停止したままのスレッド。`continue` は
+    /// これらを再開する(報告していない保留中の停止は、そのまま残す)。
+    reported_stops: HashSet<Pid>,
     /// `with_thread_paused` が送った `SIGSTOP` をまだ受け取っていない
     /// スレッド。後で届いた停止は、報告せずに読み飛ばす。
     pending_pause_stop: HashSet<Pid>,
@@ -225,6 +228,7 @@ impl Debugger {
             thread_ids: HashMap::new(),
             next_thread_id: 1,
             pending_initial_stop: HashSet::new(),
+            reported_stops: HashSet::new(),
             pending_pause_stop: HashSet::new(),
             pending_signals: HashMap::new(),
             signal_policies: HashMap::new(),

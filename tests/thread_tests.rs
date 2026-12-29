@@ -751,3 +751,35 @@ fn unlock_before_new_thread_first_stop_keeps_breakpoint_trap() {
         assert_contains(&out, "プロセスは終了しました (code=0)");
     }
 }
+
+/// TC-THR-24: フォーカスを別のスレッドに移した後の `continue` で、報告済みで
+/// 停止したままの他のスレッドも再開する(GDB と同様)。再開しないと、
+/// そのスレッドを待つスレッドが固まる(`lock_target` のバリアで待ち続ける)。
+#[test]
+fn continue_after_switching_focus_resumes_other_reported_threads() {
+    let target = build_example("lock_target", "lock_target.c", &["-pthread"]);
+    let create = include_str!("../examples/lock_target.c")
+        .lines()
+        .position(|line| line.contains("pthread_create(&threads[i]"))
+        .expect("create line should exist")
+        + 1;
+    let mut session = Session::spawn(&target, &[]);
+    session.send(&[
+        "break worker",
+        &format!("break lock_target.c:{create}"),
+        "run",
+        "continue",
+        "continue",
+        "info threads",
+        "thread 2",
+        "continue",
+        "continue",
+        "continue",
+        "continue",
+        "continue",
+        "quit",
+    ]);
+    let out = session.finish();
+    assert_not_contains(&out, "SIGSEGV");
+    assert_contains(&out, "プロセスは終了しました (code=0)");
+}
