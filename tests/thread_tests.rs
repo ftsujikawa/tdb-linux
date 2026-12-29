@@ -709,7 +709,7 @@ fn watchpoint_and_signal_in_the_joined_thread_are_reported_by_next() {
     assert_contains(&out, "シグナル SIGUSR1 を受信して停止しました");
     assert_eq!(focused_thread_id(&out), "2", "{out}");
     let out = output_of(&mut session, &["continue"]);
-    assert_contains(&out, "プロセスは終了しました (code=6)");
+    assert_contains(&out, "プロセスはシグナル SIGUSR1 で終了しました");
     session.send(&["quit"]);
     session.finish();
 }

@@ -5,7 +5,7 @@ use crate::registers;
 use anyhow::{bail, Result};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use rust_i18n::t;
 use std::path::PathBuf;
@@ -19,7 +19,8 @@ enum StepStop {
     Watchpoint(String),
     /// ブレークポイント以外の理由で停止した際の rip。
     Other(u64),
-    Unexpected,
+    /// シグナルなど、ここまでに報告を済ませた停止。
+    Reported,
 }
 
 /// `waitpid` で受け取ったイベントを処理した結果。
@@ -38,7 +39,7 @@ enum FrameFinish {
     Stopped,
     /// スタックトップが戻りアドレスではなく、何も実行していない。
     NotInCall,
-    /// 別のスレッドの停止を報告したため、待つのをやめた。
+    /// シグナルや別のスレッドの停止を報告したため、待つのをやめた。
     Interrupted,
 }
 
@@ -47,11 +48,10 @@ impl Debugger {
     /// バイトへ戻して1命令だけ実行し、書き戻す。この1命令の実行中に
     /// ハードウェアウォッチポイントが発火することがある(例えば
     /// ブレークポイントの直後の命令がちょうど監視対象への書き込みだった
-    /// 場合)。その場合の報告メッセージを `Some` で返すので、呼び出し元は
-    /// それをそのまま停止として報告し、本来予定していた `continue`/`step`
-    /// は行わないこと(この戻り値を見ずに単に `?` だけで捨てると、
-    /// ウォッチポイントのヒットを見逃してしまう)。
-    fn step_over_current_breakpoint(&mut self) -> Result<Option<String>> {
+    /// 場合)。また、その命令が不正なメモリアクセスなどでシグナルを受けることも
+    /// ある。これらの停止やプロセスの終了は、ここで報告して `true` を返すので、
+    /// 呼び出し元は、本来予定していた `continue`/`step` を行わないこと。
+    fn step_over_current_breakpoint(&mut self) -> Result<bool> {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
         // 停止中に削除されたブレークポイントの位置に追跡用のものを設置し直すと、
@@ -59,30 +59,40 @@ impl Debugger {
         let recorded = self.leak.recorded_stops.remove(&pid) == Some(regs.rip);
         let bp = self.breakpoints.get_mut(&regs.rip).filter(|bp| bp.enabled);
         if bp.is_none() && !recorded {
-            return Ok(None);
+            return Ok(false);
         }
         if let Some(bp) = bp {
             bp.disable(pid)?;
         }
         let mut watchpoint = None;
+        let mut signal = None;
         match self.resume_and_wait(pid, true)? {
             WaitStatus::Exited(tid, code) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
-                return Ok(None);
+                return Ok(true);
             }
             WaitStatus::Signaled(tid, sig, _) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_signaled", sig = sig));
-                return Ok(None);
+                return Ok(true);
             }
             WaitStatus::Stopped(_, Signal::SIGTRAP) => watchpoint = self.check_watchpoint_hit()?,
+            WaitStatus::Stopped(tid, sig) => signal = Some((tid, sig)),
             _ => {}
         }
         if let Some(bp) = self.breakpoints.get_mut(&regs.rip) {
             bp.enable(pid)?;
         }
-        Ok(watchpoint)
+        if let Some(msg) = watchpoint {
+            self.report_watchpoint(msg)?;
+            return Ok(true);
+        }
+        if let Some((tid, sig)) = signal {
+            self.report_signal_stop(tid, sig);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// ウォッチポイントのトリガー報告メッセージを表示し、現在の停止位置
@@ -102,17 +112,14 @@ impl Debugger {
             // 移っている。再開は不要で、次の停止を待つだけでよい。
             return self.wait_and_report(None);
         }
-        if let Some(msg) = self.step_over_current_breakpoint()? {
-            return self.report_watchpoint(msg);
-        }
-        if self.exited {
+        if self.step_over_current_breakpoint()? {
             return Ok(());
         }
         if self.leak.enabled {
             self.ensure_leak_breakpoints_installed();
         }
         let pid = self.pid()?;
-        ptrace::cont(pid, None)?;
+        self.resume(pid, false)?;
         let result = self.wait_and_report(None);
         if self.leak.enabled {
             self.uninstall_leak_breakpoints();
@@ -245,9 +252,13 @@ impl Debugger {
                     Ok(StepStop::Other(regs.rip))
                 }
             }
+            WaitStatus::Stopped(tid, sig) => {
+                self.report_signal_stop(tid, sig);
+                Ok(StepStop::Reported)
+            }
             other => {
                 println!("{}", t!("dbg.unexpected_wait", other = other : {:?}));
-                Ok(StepStop::Unexpected)
+                Ok(StepStop::Reported)
             }
         }
     }
@@ -336,7 +347,7 @@ impl Debugger {
             let from = registers::get_regs(pid)?.rip;
             let status = self.single_step_raw()?;
             match self.classify_line_step(status, from)? {
-                StepStop::Exited | StepStop::Signaled | StepStop::Unexpected => return Ok(()),
+                StepStop::Exited | StepStop::Signaled | StepStop::Reported => return Ok(()),
                 StepStop::Breakpoint(addr) => {
                     self.report_breakpoint(addr);
                     return Ok(());
@@ -412,7 +423,7 @@ impl Debugger {
             }
 
             match stop {
-                StepStop::Exited | StepStop::Signaled | StepStop::Unexpected => return Ok(()),
+                StepStop::Exited | StepStop::Signaled | StepStop::Reported => return Ok(()),
                 StepStop::Breakpoint(addr) => {
                     self.report_breakpoint(addr);
                     return Ok(());
@@ -473,11 +484,10 @@ impl Debugger {
             tmp.enable(pid)?;
             self.breakpoints.insert(ret_addr, tmp);
         }
-        if let Some(msg) = self.step_over_current_breakpoint()? {
-            self.report_watchpoint(msg)?;
-            return Ok(None);
-        }
-        if self.exited {
+        if self.step_over_current_breakpoint()? {
+            if !had_bp && !self.exited {
+                self.remove_breakpoint(ret_addr)?;
+            }
             return Ok(None);
         }
         let status = self.cont_until_return(ret_addr, rsp);
@@ -575,6 +585,7 @@ impl Debugger {
             }
             return status.map(|_| FrameFinish::Interrupted);
         };
+        let mut finish = FrameFinish::Stopped;
         match status {
             WaitStatus::Exited(tid, code) => {
                 self.mark_thread_exited(tid);
@@ -592,12 +603,16 @@ impl Debugger {
                     registers::set_regs(pid, &regs)?;
                 }
             }
+            WaitStatus::Stopped(tid, sig) => {
+                self.report_signal_stop(tid, sig);
+                finish = FrameFinish::Interrupted;
+            }
             _ => {}
         }
         if !had_bp && !self.exited {
             self.remove_breakpoint(ret_addr)?;
         }
-        Ok(FrameFinish::Stopped)
+        Ok(finish)
     }
 
     /// `addr` の直前に `call` 命令があるか(= 戻りアドレスとしてあり得るか)。
@@ -669,7 +684,7 @@ impl Debugger {
         loop {
             let status = match initial_status.take() {
                 Some(status) => status,
-                None => waitpid(None, Some(WaitPidFlag::__WALL))?,
+                None => self.wait_status(None, WaitPidFlag::__WALL)?,
             };
             match self.handle_wait_status(status)? {
                 WaitOutcome::Reported => return Ok(()),
@@ -685,7 +700,8 @@ impl Debugger {
     /// ポイントなどなら静かに再開し、フォーカスは変えない。
     pub(super) fn report_other_stop(&mut self, tid: Pid) -> Result<bool> {
         let focus = self.current_tid;
-        let mut status = waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))?;
+        let flags = WaitPidFlag::WNOHANG | WaitPidFlag::__WALL;
+        let mut status = self.wait_status(Some(tid), flags)?;
         if status == WaitStatus::StillAlive {
             return Ok(false);
         }
@@ -712,7 +728,13 @@ impl Debugger {
             return Ok(WaitOutcome::Resumed);
         }
 
-        if let WaitStatus::Stopped(tid, _) = status {
+        if let WaitStatus::PtraceSyscall(tid) = status {
+            // リアルタイムシグナルは、停止を報告せずに対象へ渡す。
+            self.resume_or_hold(tid);
+            return Ok(WaitOutcome::Resumed);
+        }
+
+        if let WaitStatus::Stopped(tid, sig) = status {
             // 未登録なら念のため登録する(通常は CLONE イベント側で
             // 先に登録済みのはずだが、イベントが逆順で届く可能性に備える)。
             self.register_thread(tid);
@@ -737,7 +759,9 @@ impl Debugger {
             if self.locked_tid.map(|locked| locked != tid).unwrap_or(false) {
                 // `lock` 中でロック対象以外のスレッドの停止(`lock` 時に
                 // 送った `SIGSTOP` によるものが典型)。報告せず、
-                // 停止させたままにする(再開しない)。
+                // 停止させたままにする(再開しない)。他のシグナルは、`unlock`
+                // で再開するときに渡す。
+                self.record_signal(tid, sig);
                 return Ok(WaitOutcome::Resumed);
             }
         }
@@ -807,14 +831,10 @@ impl Debugger {
                     regs.rip = bp_addr;
                     registers::set_regs(pid, &regs)?;
                     if self.leak.enabled && self.handle_leak_breakpoint(bp_addr)? {
-                        if let Some(msg) = self.step_over_current_breakpoint()? {
-                            self.report_watchpoint(msg)?;
+                        if self.step_over_current_breakpoint()? {
                             return Ok(WaitOutcome::Reported);
                         }
-                        if self.exited {
-                            return Ok(WaitOutcome::Reported);
-                        }
-                        ptrace::cont(pid, None)?;
+                        self.resume(pid, false)?;
                         return Ok(WaitOutcome::Resumed);
                     }
                     if !self.is_skip_target_reached(bp_addr)?
@@ -833,7 +853,7 @@ impl Debugger {
                                 self.report_watchpoint(msg)?;
                                 return Ok(WaitOutcome::Reported);
                             }
-                            ptrace::cont(pid, None)?;
+                            self.resume(pid, false)?;
                         } else {
                             return Ok(WaitOutcome::Again(status));
                         }
@@ -856,17 +876,7 @@ impl Debugger {
             }
             WaitStatus::Stopped(tid, sig) => {
                 self.current_tid = Some(tid);
-                println!("{}", t!("dbg.stopped_signal", sig = sig));
-                // SIGINT (Ctrl-C) による停止は、GDB 同様ユーザーが実行中の
-                // デバッグ対象を一時停止させて状況を見たいという意図が
-                // 明確なため、停止した PC のソース位置(無ければ逆アセンブル)
-                // も併せて表示する。他のシグナル(クラッシュ系等)では
-                // 従来通りシグナル名のみを表示する。
-                if sig == Signal::SIGINT {
-                    if let Ok(regs) = registers::get_regs(tid) {
-                        self.show_stop_location(regs.rip);
-                    }
-                }
+                self.report_signal_stop(tid, sig);
                 return Ok(WaitOutcome::Reported);
             }
             other => {
@@ -878,7 +888,10 @@ impl Debugger {
 }
 
 fn is_single_step_trap(pid: Pid) -> bool {
-    ptrace::getsiginfo(pid).is_ok_and(|info| info.si_code == libc::TRAP_TRACE)
+    // シグナルを渡して1命令進めると、ハンドラの先頭で、`si_code` が `SIGTRAP`
+    // の停止になる。
+    ptrace::getsiginfo(pid)
+        .is_ok_and(|info| matches!(info.si_code, libc::TRAP_TRACE | libc::SIGTRAP))
 }
 
 /// 先頭が near return (`ret` / `ret imm16`、`rep`/`bnd` 付きを含む) かどうか。

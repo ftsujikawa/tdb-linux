@@ -9,6 +9,7 @@
 /examples/termination_target
 /examples/create_target
 /examples/globals_target
+/examples/signal_target
 /examples/leak_target
 /examples/break_target
 /examples/orphan_target

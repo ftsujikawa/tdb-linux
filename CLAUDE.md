@@ -30,7 +30,7 @@ cargo llvm-cov --all-targets                            # カバレッジ（carg
 処理の流れ: `main.rs`（ロケール判定・`Debugger::new`・SIGINT 転送）→ `repl.rs::run_repl`/`dispatch`（コマンド解釈）→ `Debugger` のメソッド。
 
 - `src/debugger.rs`: `Debugger` 構造体の状態と初期化のみ。`impl Debugger` は責務ごとに `src/debugger/` へ分割されています。
-  - `process.rs`（起動・待機・スレッド/fork 管理・kill）、`execution.rs`（continue/step/next/stepi/nexti/up）、`breakpoints.rs`（ブレークポイント・ウォッチポイント）、`inspection.rs`（変数/メモリ/レジスタ/ソース/スタック表示と代入）、`locations.rs`（DWARF 場所式評価・CFI による CFA 解決）、`leak_tracking.rs`（malloc/free フック）。
+  - `process.rs`（起動・待機・スレッド/fork 管理・kill）、`execution.rs`（continue/step/next/stepi/nexti/up）、`breakpoints.rs`（ブレークポイント・ウォッチポイント）、`inspection.rs`（変数/メモリ/レジスタ/ソース/スタック表示と代入）、`locations.rs`（DWARF 場所式評価・CFI による CFA 解決）、`leak_tracking.rs`（malloc/free フック）、`signals.rs`（シグナルの報告と受け渡し。対象の再開は `resume`、待機は `wait_status` を使う）。
 - `dwarf_info.rs`（gimli で行番号・関数・変数・型・CFI を解析）、`elf_info.rs`（goblin で `STT_FUNC` シンボル）、`disasm.rs`（iced-x86）、`registers.rs`（ptrace レジスタ入出力、x87/SSE 変換）、`breakpoint.rs`（`int3` パッチ）、`leak.rs`（リーク追跡の状態）。
 - 式評価: `src/expr.l` + `src/expr.y`（grmtools）→ 構文木 `RawExpr` → `expr.rs::eval_ast` で評価します。パーサーのアクションでは評価しません。エラー回復は `RecoveryKind::None` で無効にしているため、構文エラーは修復せずにそのまま報告します（`build.rs` のコメント参照）。
 - コマンド行の分割は `src/command.l`（文法なしのレキサー）で行い、各コマンドの引数は `repl.rs` の Rust コードで解釈します。構文を変えるときは `.l`/`.y` を編集してください。生成コードは `target/` 内にあり、コミットしません。
@@ -44,7 +44,7 @@ cargo llvm-cov --all-targets                            # カバレッジ（carg
 
 ## テストの書き方
 
-- 統合テストは `tests/*_tests.rs`（カテゴリ別: bp/wp/exec/thread/view/expr/leak/i18n_misc/location/elf）にあります。`#[path = "support/mod.rs"] mod support;` でヘルパーを読み込み、`build_example(...)`/`target_hello()` などで `examples/*.c` を `target/test-fixtures/` にビルドします。そのうえで `run_script(&target, &args, &[コマンド...])` や `Session`（`send`/`wait_for`/`sync`/`interrupt`/`finish`）で tdb を子プロセスとして操作し、出力を検証します。
+- 統合テストは `tests/*_tests.rs`（カテゴリ別: bp/wp/exec/signal/thread/view/expr/leak/i18n_misc/location/elf）にあります。`#[path = "support/mod.rs"] mod support;` でヘルパーを読み込み、`build_example(...)`/`target_hello()` などで `examples/*.c` を `target/test-fixtures/` にビルドします。そのうえで `run_script(&target, &args, &[コマンド...])` や `Session`（`send`/`wait_for`/`sync`/`interrupt`/`finish`）で tdb を子プロセスとして操作し、出力を検証します。
 - `Session` は `LC_ALL` を引き継がず、既定では日本語で起動します。そのため、多くのテストは日本語メッセージで `assert_contains` しています。メッセージを変更すると既存テストが壊れることがあります。
 - テスト名には検証する動作が分かる名前を付けてください（例: `duplicate_breakpoint_at_same_address_is_rejected`）。仕様書に対応するテストには `/// TC-BP-01: ...` のようにテストケース ID を書きます。要件（`docs/要件定義書.md` の REQ-ID）とテストケース（`docs/テスト仕様書.md` の TC-ID）は対応付けられているので、機能を追加したら両方の文書を更新してください。
 - コマンドを変更したら、正常系と関連するエラー系の両方をテストしてください。アドレスや pid など環境に依存する値を完全一致で検証しないでください。

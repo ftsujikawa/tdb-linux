@@ -178,6 +178,7 @@ impl Debugger {
                     registers::set_regs(pid, &regs)?;
                 }
             }
+            WaitStatus::Stopped(tid, sig) => self.record_signal(tid, sig),
             _ => {}
         }
         if !had_bp && !self.exited {

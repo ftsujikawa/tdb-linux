@@ -4,6 +4,7 @@ mod inspection;
 mod leak_tracking;
 mod locations;
 mod process;
+mod signals;
 
 use crate::breakpoint::Breakpoint;
 use crate::dwarf_info::DwarfInfo;
@@ -112,6 +113,8 @@ pub struct Debugger {
     /// `with_thread_paused` が送った `SIGSTOP` をまだ受け取っていない
     /// スレッド。後で届いた停止は、報告せずに読み飛ばす。
     pending_pause_stop: HashSet<Pid>,
+    /// 停止の原因になり、再開時に対象へ渡すシグナルの番号(スレッドごと)。
+    pending_signals: HashMap<Pid, i32>,
     /// `lock <n>` でロックされているスレッドの tid。`Some` の間、
     /// `continue`/`step` 系はこのスレッドのみを実行させ、他の既知の
     /// スレッド(新規に作られたものも含む)は明示的に停止させたままにする
@@ -214,6 +217,7 @@ impl Debugger {
             next_thread_id: 1,
             pending_initial_stop: HashSet::new(),
             pending_pause_stop: HashSet::new(),
+            pending_signals: HashMap::new(),
             locked_tid: None,
             processes: HashSet::new(),
         })

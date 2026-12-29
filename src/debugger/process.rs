@@ -1,6 +1,7 @@
 use super::{Debugger, PendingBreak, DEBUGGEE_PID};
 use crate::registers;
 use anyhow::{anyhow, bail, Context, Result};
+use nix::errno::Errno;
 use nix::sys::personality::{self, Persona};
 use nix::sys::ptrace;
 use nix::sys::ptrace::Options;
@@ -186,7 +187,7 @@ impl Debugger {
                     WaitStatus::Stopped(_, Signal::SIGSTOP)
                     | WaitStatus::PtraceEvent(_, Signal::SIGSTOP, 0),
                 ) => {
-                    let _ = waitpid(tid, Some(WaitPidFlag::__WALL));
+                    let _ = self.wait_status(Some(tid), WaitPidFlag::__WALL);
                     self.pending_pause_stop.remove(&tid);
                     if self.pending_initial_stop.remove(&tid) {
                         // 自動アタッチ直後の初回停止を兼ねていた。
@@ -194,6 +195,11 @@ impl Debugger {
                     }
                     action(self);
                     self.resume_or_hold(tid);
+                    return true;
+                }
+                // リアルタイムシグナルによる停止は、`nix` では表せない。
+                Err(Errno::EINVAL) => {
+                    action(self);
                     return true;
                 }
                 Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
@@ -252,16 +258,20 @@ impl Debugger {
     /// やり直す(シグナルは命令を実行する前に届く)。
     pub(super) fn resume_and_wait(&mut self, tid: Pid, step: bool) -> Result<WaitStatus> {
         loop {
-            if step {
-                ptrace::step(tid, None)?;
-            } else {
-                ptrace::cont(tid, None)?;
-            }
+            self.resume(tid, step)?;
             let status = self.wait_for_thread(tid)?;
-            if !self.take_pause_stop(status) && !self.adopt_new_thread(status) {
+            if !self.is_internal_stop(status) {
                 return Ok(status);
             }
         }
+    }
+
+    /// `status` が、報告せずにそのまま再開すべき停止かどうか。必要な処理は
+    /// ここで済ませる。リアルタイムシグナルは、停止を報告せずに対象へ渡す。
+    fn is_internal_stop(&mut self, status: WaitStatus) -> bool {
+        matches!(status, WaitStatus::PtraceSyscall(_))
+            || self.take_pause_stop(status)
+            || self.adopt_new_thread(status)
     }
 
     /// `tid` を次の停止まで進めて待つ。`resume_and_wait` と違い、長く待つ間に
@@ -270,11 +280,11 @@ impl Debugger {
     /// スレッドを待っていることがあるため。
     pub(super) fn resume_until_stop(&mut self, tid: Pid) -> Result<Option<WaitStatus>> {
         loop {
-            ptrace::cont(tid, None)?;
+            self.resume(tid, false)?;
             let Some(status) = self.wait_for_thread_or_other_stop(tid, true)? else {
                 return Ok(None);
             };
-            if !self.take_pause_stop(status) && !self.adopt_new_thread(status) {
+            if !self.is_internal_stop(status) {
                 return Ok(Some(status));
             }
         }
@@ -345,8 +355,15 @@ impl Debugger {
             | WaitPidFlag::WNOHANG
             | WaitPidFlag::WNOWAIT
             | WaitPidFlag::__WALL;
-        let Ok(WaitStatus::PtraceEvent(_, signal, event)) = waitid(Id::Pid(tid), peek) else {
-            return false;
+        let (signal, event) = match waitid(Id::Pid(tid), peek) {
+            Ok(WaitStatus::PtraceEvent(_, signal, event)) => (signal, event),
+            // リアルタイムシグナルによる停止は、`nix` では表せない。
+            Err(Errno::EINVAL) => {
+                let _ = self.wait_status(Some(tid), WaitPidFlag::WNOHANG | WaitPidFlag::__WALL);
+                self.resume_or_hold(tid);
+                return true;
+            }
+            _ => return false,
         };
         let is_initial = self.pending_initial_stop.contains(&tid);
         let is_pause = signal == Signal::SIGSTOP && self.pending_pause_stop.contains(&tid);
@@ -354,7 +371,8 @@ impl Debugger {
         if event == 0 && !is_initial && !is_pause && !is_exec {
             return false;
         }
-        let Ok(status) = waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) else {
+        let flags = WaitPidFlag::WNOHANG | WaitPidFlag::__WALL;
+        let Ok(status) = self.wait_status(Some(tid), flags) else {
             return false;
         };
         if event != 0 {
@@ -394,7 +412,7 @@ impl Debugger {
         const LIFTED_LIMIT: Duration = Duration::from_millis(200);
         const REPORT_AFTER: Duration = Duration::from_millis(500);
         if self.threads.len() <= 1 {
-            return Ok(Some(waitpid(tid, None)?));
+            return Ok(Some(self.wait_status(Some(tid), WaitPidFlag::__WALL)?));
         }
         // 1命令だけ実行するためにブレークポイントを外している間は、他のスレッドが
         // 停止せずに通り抜けないよう、新しく動かさない。ただし、その命令が
@@ -404,7 +422,7 @@ impl Debugger {
         let mut tries = 0;
         let mut last_passed = start;
         loop {
-            match waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL))? {
+            match self.wait_status(Some(tid), WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)? {
                 WaitStatus::StillAlive => {}
                 status => return Ok(Some(status)),
             }
@@ -523,7 +541,7 @@ impl Debugger {
         if !Self::is_thread_dead(tid) {
             return None;
         }
-        match waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
+        match self.wait_status(Some(tid), WaitPidFlag::WNOHANG | WaitPidFlag::__WALL) {
             Ok(WaitStatus::StillAlive) => None,
             result => {
                 self.on_thread_gone(tid);
@@ -583,6 +601,7 @@ impl Debugger {
         self.thread_ids.retain(|_, &mut t| t != tid);
         self.processes.remove(&tid);
         self.pending_pause_stop.remove(&tid);
+        self.pending_signals.remove(&tid);
         if self.current_tid == Some(tid) {
             self.current_tid = self.threads.iter().next().copied();
         }
@@ -621,7 +640,9 @@ impl Debugger {
             if let Some(bp) = self.breakpoints.get_mut(&bp_addr) {
                 let _ = bp.disable(tid);
             }
-            let _ = self.resume_and_wait(tid, true);
+            if let Ok(WaitStatus::Stopped(_, sig)) = self.resume_and_wait(tid, true) {
+                self.record_signal(tid, sig);
+            }
             if let Some(bp) = self.breakpoints.get_mut(&bp_addr) {
                 let _ = bp.enable(tid);
             }
@@ -631,15 +652,15 @@ impl Debugger {
                 return;
             }
         }
-        let _ = ptrace::cont(tid, None);
+        let _ = self.resume(tid, false);
     }
 
     /// `tid` がロック中でない、またはロックされていなければ再開し、
     /// ロック中で `tid` がロック対象でなければ何もせず停止させたままにする
     /// (`wait_and_report` の各所で「内部的に静かに再開してよいか」の判定に使う)。
-    pub(super) fn resume_or_hold(&self, tid: Pid) {
+    pub(super) fn resume_or_hold(&mut self, tid: Pid) {
         if self.locked_tid.map(|locked| locked == tid).unwrap_or(true) {
-            let _ = ptrace::cont(tid, None);
+            let _ = self.resume(tid, false);
         }
     }
 
@@ -845,6 +866,7 @@ impl Debugger {
         self.next_thread_id = 1;
         self.pending_initial_stop.clear();
         self.pending_pause_stop.clear();
+        self.pending_signals.clear();
         self.locked_tid = None;
         self.processes.clear();
 
@@ -1008,7 +1030,7 @@ impl Debugger {
                 // 即座に返るはずだが、念のため上限回数付きの `__WALL` ループで
                 // 無限ブロックを避ける)。
                 for _ in 0..64 {
-                    match waitpid(None, Some(WaitPidFlag::__WALL)) {
+                    match self.wait_status(None, WaitPidFlag::__WALL) {
                         Ok(WaitStatus::Exited(..)) | Ok(WaitStatus::Signaled(..)) => continue,
                         Ok(_) => continue,
                         Err(_) => break,
@@ -1023,6 +1045,7 @@ impl Debugger {
         self.thread_ids.clear();
         self.pending_initial_stop.clear();
         self.pending_pause_stop.clear();
+        self.pending_signals.clear();
         self.locked_tid = None;
         self.processes.clear();
     }
