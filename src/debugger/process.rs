@@ -257,21 +257,28 @@ impl Debugger {
     /// `with_thread_paused` の `SIGSTOP` が遅れて届いた場合は、読み飛ばして
     /// やり直す(シグナルは命令を実行する前に届く)。
     pub(super) fn resume_and_wait(&mut self, tid: Pid, step: bool) -> Result<WaitStatus> {
+        self.silent_signal_origin = None;
         loop {
             self.resume(tid, step)?;
             let status = self.wait_for_thread(tid)?;
             if !self.is_internal_stop(status) {
                 return Ok(status);
             }
+            if step && self.signal_to_deliver(tid).is_some() {
+                let regs = registers::get_regs(tid)?;
+                self.silent_signal_origin = Some((regs.rip, regs.rsp));
+            }
         }
     }
 
     /// `status` が、報告せずにそのまま再開すべき停止かどうか。必要な処理は
-    /// ここで済ませる。リアルタイムシグナルは、停止を報告せずに対象へ渡す。
+    /// ここで済ませる。`nostop` のシグナルとリアルタイムシグナルは、停止を
+    /// 報告せずに対象へ渡す。
     fn is_internal_stop(&mut self, status: WaitStatus) -> bool {
         matches!(status, WaitStatus::PtraceSyscall(_))
             || self.take_pause_stop(status)
             || self.adopt_new_thread(status)
+            || self.take_nostop_signal(status)
     }
 
     /// `tid` を次の停止まで進めて待つ。`resume_and_wait` と違い、長く待つ間に
@@ -347,7 +354,8 @@ impl Debugger {
     }
 
     /// フォーカス中でないスレッド `tid` が、ユーザーに報告する必要のない理由
-    /// (スレッドの作成・初回停止・`with_thread_paused` の停止・`execve`)で
+    /// (スレッドの作成・初回停止・`with_thread_paused` の停止・`execve`・
+    /// `nostop` のシグナル)で
     /// 停止していれば、処理して再開し、`true` を返す。それ以外の停止は消費
     /// せず、後で `wait_and_report` が報告する。
     fn service_internal_stop(&mut self, tid: Pid) -> bool {
@@ -368,7 +376,8 @@ impl Debugger {
         let is_initial = self.pending_initial_stop.contains(&tid);
         let is_pause = signal == Signal::SIGSTOP && self.pending_pause_stop.contains(&tid);
         let is_exec = event == 0 && signal == Signal::SIGTRAP && is_exec_trap(tid);
-        if event == 0 && !is_initial && !is_pause && !is_exec {
+        let is_nostop = event == 0 && self.is_nostop_signal(signal);
+        if event == 0 && !is_initial && !is_pause && !is_exec && !is_nostop {
             return false;
         }
         let flags = WaitPidFlag::WNOHANG | WaitPidFlag::__WALL;
@@ -383,6 +392,8 @@ impl Debugger {
                 self.pending_pause_stop.remove(&tid);
             }
             self.prepare_new_thread(tid);
+        } else if is_nostop {
+            self.take_nostop_signal(status);
         }
         self.resume_or_hold(tid);
         true

@@ -24,6 +24,12 @@ help:
                                   <n> は info threads の番号または括弧内の tid のどちらでも可)
       unlock                    lock によるスレッド実行制限を解除し、他のスレッドも再開する
       continue, c               実行を再開する
+      signal 0                  停止の原因になったシグナルを対象に渡さずに、実行を再開する
+      signal <シグナル>          指定したシグナルを対象に渡して、実行を再開する(例: signal SIGUSR1)
+      handle <シグナル> <動作>... シグナルを受けたときの動作を変える(動作: stop/nostop=停止する/しない、
+                                  print/noprint=表示する/しない、pass/nopass=対象に渡す/渡さない、
+                                  例: handle SIGCHLD nostop noprint)
+      info signals [シグナル], i s シグナルを受けたときの動作を表示する
       stepi, si                 機械語命令を1つ実行する
       nexti, ni                 call をまたいで機械語命令を1つ実行する
       step, s                   ソース行単位でステップイン実行する(DWARF情報が必要)
@@ -91,6 +97,11 @@ help:
                                   <n> can be either the info threads number or the tid shown in parentheses)
       unlock                    Release the lock set by `lock`, resuming other threads
       continue, c               Resume execution
+      signal 0                  Resume without delivering the signal that stopped the program
+      signal <signal>           Resume, delivering the given signal (e.g. signal SIGUSR1)
+      handle <signal> <action>... Change how a signal is handled (actions: stop/nostop, print/noprint,
+                                  pass/nopass to the program, e.g. handle SIGCHLD nostop noprint)
+      info signals [signal], i s Show how signals are handled
       stepi, si                 Execute one machine instruction
       nexti, ni                 Execute one machine instruction, stepping over calls
       step, s                   Step one source line, stepping into calls (requires DWARF info)
@@ -184,8 +195,14 @@ repl.usage_break:
   ja: "使い方: break <func|ファイル:行番号|*addr> [if <式>]"
   en: "Usage: break <func|file:line|*addr> [if <expr>]"
 repl.usage_info:
-  ja: "使い方: info breakpoints | info watchpoints | info threads | info registers"
-  en: "Usage: info breakpoints | info watchpoints | info threads | info registers"
+  ja: "使い方: info breakpoints | info watchpoints | info threads | info registers | info signals"
+  en: "Usage: info breakpoints | info watchpoints | info threads | info registers | info signals"
+repl.usage_signal:
+  ja: "使い方: signal <シグナル名|0> (0 はシグナルを渡さずに再開)"
+  en: "Usage: signal <signal|0> (0 resumes without delivering a signal)"
+repl.usage_handle:
+  ja: "使い方: handle <シグナル名> <動作>... (動作: stop, nostop, print, noprint, pass, nopass)"
+  en: "Usage: handle <signal> <action>... (actions: stop, nostop, print, noprint, pass, nopass)"
 repl.usage_thread:
   ja: "使い方: thread <スレッド番号>"
   en: "Usage: thread <thread-number>"
@@ -416,6 +433,33 @@ dbg.stopped_sigtrap:
 dbg.stopped_signal:
   ja: "シグナル %{sig} を受信して停止しました"
   en: "Stopped after receiving signal %{sig}"
+dbg.signal_received:
+  ja: "シグナル %{sig} を受信しました"
+  en: "Received signal %{sig}"
+dbg.signal_unknown:
+  ja: "不明なシグナル: '%{name}'"
+  en: "Unknown signal: '%{name}'"
+dbg.signal_bad_action:
+  ja: "不明な動作: '%{action}' (stop, nostop, print, noprint, pass, nopass が使えます)"
+  en: "Unknown action: '%{action}' (stop, nostop, print, noprint, pass, nopass are supported)"
+dbg.signal_not_configurable:
+  ja: "%{sig} の動作は変更できません"
+  en: "The handling of %{sig} cannot be changed"
+dbg.signal_int_must_stop:
+  ja: "SIGINT は Ctrl-C による中断に使うため、nostop/noprint にはできません"
+  en: "SIGINT is used to interrupt the program with Ctrl-C, so nostop/noprint is not allowed"
+dbg.signal_target_running:
+  ja: "スレッドが停止していないため、シグナルを指定して再開できません"
+  en: "Cannot resume with a signal: the thread is not stopped"
+dbg.signal_policy:
+  ja: "%{sig} 停止: %{stop}, 表示: %{print}, 対象に渡す: %{pass}"
+  en: "%{sig} stop: %{stop}, print: %{print}, pass to program: %{pass}"
+dbg.signal_yes:
+  ja: "はい"
+  en: "yes"
+dbg.signal_no:
+  ja: "いいえ"
+  en: "no"
 dbg.leak_tracking_state:
   ja: "メモリリーク追跡: %{state}"
   en: "Memory leak tracking: %{state}"

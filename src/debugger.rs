@@ -114,7 +114,12 @@ pub struct Debugger {
     /// スレッド。後で届いた停止は、報告せずに読み飛ばす。
     pending_pause_stop: HashSet<Pid>,
     /// 停止の原因になり、再開時に対象へ渡すシグナルの番号(スレッドごと)。
-    pending_signals: HashMap<Pid, i32>,
+    pending_signals: HashMap<Pid, signals::PendingSignal>,
+    /// `handle` で変更した、シグナルごとの動作。`run` し直しても引き継ぐ。
+    signal_policies: HashMap<Signal, signals::SignalPolicy>,
+    /// 直前の1命令実行中に、報告せずにシグナルを渡したときの rip と rsp。
+    /// ハンドラの先頭で止まるので、`step`/`next` はここへ戻るまで進める。
+    silent_signal_origin: Option<(u64, u64)>,
     /// `lock <n>` でロックされているスレッドの tid。`Some` の間、
     /// `continue`/`step` 系はこのスレッドのみを実行させ、他の既知の
     /// スレッド(新規に作られたものも含む)は明示的に停止させたままにする
@@ -218,6 +223,8 @@ impl Debugger {
             pending_initial_stop: HashSet::new(),
             pending_pause_stop: HashSet::new(),
             pending_signals: HashMap::new(),
+            signal_policies: HashMap::new(),
+            silent_signal_origin: None,
             locked_tid: None,
             processes: HashSet::new(),
         })

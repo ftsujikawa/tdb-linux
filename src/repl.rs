@@ -89,6 +89,7 @@ fn dispatch(dbg: &mut Debugger, line: &str) -> bool {
             }
             Some("threads") | Some("t") => dbg.list_threads(),
             Some("registers") | Some("r") => dbg.print_regs(),
+            Some("signals") | Some("s") => dbg.list_signal_policies(rest.get(1).copied()),
             _ => {
                 println!("{}", t!("repl.usage_info"));
                 Ok(())
@@ -132,6 +133,20 @@ fn dispatch(dbg: &mut Debugger, line: &str) -> bool {
             }
         },
         "continue" | "c" => dbg.cont(),
+        "signal" => match rest.as_slice() {
+            [signal] => dbg.cont_with_signal(signal),
+            _ => {
+                println!("{}", t!("repl.usage_signal"));
+                Ok(())
+            }
+        },
+        "handle" => match rest.as_slice() {
+            [signal, actions @ ..] if !actions.is_empty() => dbg.set_signal_policy(signal, actions),
+            _ => {
+                println!("{}", t!("repl.usage_handle"));
+                Ok(())
+            }
+        },
         "stepi" | "si" => dbg.stepi(),
         "nexti" | "ni" => dbg.nexti(),
         "step" | "s" => dbg.step_line(),

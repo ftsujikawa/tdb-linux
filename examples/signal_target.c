@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 volatile sig_atomic_t handled;
@@ -48,7 +49,7 @@ int threads(void) {
     for (i = 0; i < 2; i++)
         pthread_create(&thread[i], NULL, raiser, &numbers[i]);
     for (i = 0; i < 2; i++)
-        pthread_join(thread[i], NULL);
+        pthread_join(thread[i], NULL); /* line of join in threads */
     return wrong_thread ? 99 : handled;
 }
 
@@ -66,6 +67,29 @@ int cancel(void) {
     pthread_cancel(thread);        /* line of cancel */
     pthread_join(thread, &result); /* line of join */
     return result == PTHREAD_CANCELED ? 7 : 8;
+}
+
+int *pointer;
+
+int dereference(void) {
+    int value = 6;
+    int *fixed = &value;
+    value = *pointer; /* null dereference */
+    return value + (fixed != NULL);
+}
+
+/* 1ミリ秒ごとに `SIGALRM` を受けながら計算する。 */
+int timer(void) {
+    struct itimerval interval = {{0, 1000}, {0, 1000}};
+    volatile long sum = 0;
+    int i;
+    signal(SIGALRM, on_signal);
+    setitimer(ITIMER_REAL, &interval, NULL);
+    for (i = 0; i < 100000; i++)
+        sum += i; /* line in loop */
+    while (handled < 3)
+        usleep(1000);
+    return 9; /* end of timer */
 }
 
 int main(int argc, char **argv) {
@@ -90,6 +114,10 @@ int main(int argc, char **argv) {
         return raise_twice(SIGUSR1);
     if (!strcmp(mode, "threads"))
         return threads();
+    if (!strcmp(mode, "null"))
+        return dereference();
+    if (!strcmp(mode, "timer"))
+        return timer();
     if (!strcmp(mode, "cancel"))
         return cancel();
     return crash();

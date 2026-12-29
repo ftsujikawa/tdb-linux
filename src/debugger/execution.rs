@@ -23,6 +23,16 @@ enum StepStop {
     Reported,
 }
 
+/// `step_over_current_breakpoint` の結果。
+enum StepOver {
+    /// 通り過ぎた(またはブレークポイントが無かった)。続けて再開してよい。
+    Passed,
+    /// 停止や終了を報告した。
+    Reported,
+    /// 別のブレークポイントで停止した。まだ処理も報告もしていない。
+    Stopped(WaitStatus),
+}
+
 /// `waitpid` で受け取ったイベントを処理した結果。
 enum WaitOutcome {
     /// 停止や終了を報告した。
@@ -49,50 +59,48 @@ impl Debugger {
     /// ハードウェアウォッチポイントが発火することがある(例えば
     /// ブレークポイントの直後の命令がちょうど監視対象への書き込みだった
     /// 場合)。また、その命令が不正なメモリアクセスなどでシグナルを受けることも
-    /// ある。これらの停止やプロセスの終了は、ここで報告して `true` を返すので、
-    /// 呼び出し元は、本来予定していた `continue`/`step` を行わないこと。
-    fn step_over_current_breakpoint(&mut self) -> Result<bool> {
+    /// ある。これらの停止やプロセスの終了は、ここで報告して `Reported` を返す
+    /// ので、呼び出し元は、本来予定していた `continue`/`step` を行わないこと。
+    fn step_over_current_breakpoint(&mut self) -> Result<StepOver> {
         let pid = self.pid()?;
-        let regs = registers::get_regs(pid)?;
+        let rip = registers::get_regs(pid)?.rip;
         // 停止中に削除されたブレークポイントの位置に追跡用のものを設置し直すと、
         // 記録済みの `free` 等にもう一度当たるため、ここで通り過ぎておく。
-        let recorded = self.leak.recorded_stops.remove(&pid) == Some(regs.rip);
-        let bp = self.breakpoints.get_mut(&regs.rip).filter(|bp| bp.enabled);
-        if bp.is_none() && !recorded {
-            return Ok(false);
+        let recorded = self.leak.recorded_stops.get(&pid) == Some(&rip);
+        let at_bp = self.breakpoints.get(&rip).is_some_and(|bp| bp.enabled);
+        if !at_bp && !recorded {
+            self.leak.recorded_stops.remove(&pid);
+            return Ok(StepOver::Passed);
         }
-        if let Some(bp) = bp {
-            bp.disable(pid)?;
-        }
-        let mut watchpoint = None;
-        let mut signal = None;
-        match self.resume_and_wait(pid, true)? {
-            WaitStatus::Exited(tid, code) => {
+        match self.step_instruction()? {
+            None => return Ok(StepOver::Reported),
+            Some(WaitStatus::Exited(tid, code)) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
-                return Ok(true);
+                return Ok(StepOver::Reported);
             }
-            WaitStatus::Signaled(tid, sig, _) => {
+            Some(WaitStatus::Signaled(tid, sig, _)) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_signaled", sig = sig));
-                return Ok(true);
+                return Ok(StepOver::Reported);
             }
-            WaitStatus::Stopped(_, Signal::SIGTRAP) => watchpoint = self.check_watchpoint_hit()?,
-            WaitStatus::Stopped(tid, sig) => signal = Some((tid, sig)),
-            _ => {}
+            Some(status @ WaitStatus::Stopped(_, Signal::SIGTRAP)) => {
+                // `nostop` のシグナルのハンドラの中で、ブレークポイントに達した。
+                if is_int3_trap(pid) {
+                    return Ok(StepOver::Stopped(status));
+                }
+                if let Some(msg) = self.check_watchpoint_hit()? {
+                    self.report_watchpoint(msg)?;
+                    return Ok(StepOver::Reported);
+                }
+            }
+            Some(WaitStatus::Stopped(tid, sig)) => {
+                self.report_signal_stop(tid, sig);
+                return Ok(StepOver::Reported);
+            }
+            Some(_) => {}
         }
-        if let Some(bp) = self.breakpoints.get_mut(&regs.rip) {
-            bp.enable(pid)?;
-        }
-        if let Some(msg) = watchpoint {
-            self.report_watchpoint(msg)?;
-            return Ok(true);
-        }
-        if let Some((tid, sig)) = signal {
-            self.report_signal_stop(tid, sig);
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(StepOver::Passed)
     }
 
     /// ウォッチポイントのトリガー報告メッセージを表示し、現在の停止位置
@@ -112,8 +120,10 @@ impl Debugger {
             // 移っている。再開は不要で、次の停止を待つだけでよい。
             return self.wait_and_report(None);
         }
-        if self.step_over_current_breakpoint()? {
-            return Ok(());
+        match self.step_over_current_breakpoint()? {
+            StepOver::Passed => {}
+            StepOver::Reported => return Ok(()),
+            StepOver::Stopped(status) => return self.wait_and_report(Some(status)),
         }
         if self.leak.enabled {
             self.ensure_leak_breakpoints_installed();
@@ -128,7 +138,9 @@ impl Debugger {
     }
 
     pub fn stepi(&mut self) -> Result<()> {
-        let status = self.single_step_raw()?;
+        let Some(status) = self.step_instruction()? else {
+            return Ok(());
+        };
         self.wait_and_report(Some(status))
     }
 
@@ -203,6 +215,54 @@ impl Debugger {
             }
         }
         Ok(status)
+    }
+
+    /// `single_step_raw` と同じだが、途中で `nostop` のシグナルを受けたら、
+    /// ハンドラを最後まで実行してから1命令進める。ハンドラの中のブレーク
+    /// ポイントなどで停止すれば、その状態を返す。別のスレッドの停止を報告して
+    /// 待つのをやめた場合は `None` を返す。
+    fn step_instruction(&mut self) -> Result<Option<WaitStatus>> {
+        let pid = self.pid()?;
+        loop {
+            let from = registers::get_regs(pid)?.rip;
+            let status = self.single_step_raw()?;
+            let Some((rip, rsp)) = self.silent_signal_origin.take() else {
+                return Ok(Some(status));
+            };
+            if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP))
+                || !is_at_handler_entry(pid)
+            {
+                return Ok(Some(status));
+            }
+
+            let had_bp = self.breakpoints.contains_key(&rip);
+            if !had_bp {
+                let mut tmp = Breakpoint::new(rip);
+                tmp.enable(pid)?;
+                self.breakpoints.insert(rip, tmp);
+            }
+            let status = self.cont_until_return(rip, rsp);
+            let mut has_returned = false;
+            if matches!(status, Ok(Some(WaitStatus::Stopped(_, Signal::SIGTRAP)))) {
+                let mut regs = registers::get_regs(pid)?;
+                if is_int3_trap(pid) && regs.rip.wrapping_sub(1) == rip && regs.rsp >= rsp {
+                    regs.rip = rip;
+                    registers::set_regs(pid, &regs)?;
+                    has_returned = true;
+                }
+            }
+            let is_gone = matches!(
+                status,
+                Ok(Some(WaitStatus::Exited(..) | WaitStatus::Signaled(..)))
+            );
+            if !had_bp && !self.exited && !is_gone {
+                self.remove_breakpoint(rip)?;
+            }
+            // システムコールの途中で受けた場合は、命令の実行を終えている。
+            if !has_returned || rip != from {
+                return status;
+            }
+        }
     }
 
     /// addr のシンボル名 (関数名) を解決する。見つからなければ "??"。
@@ -345,7 +405,9 @@ impl Debugger {
 
         loop {
             let from = registers::get_regs(pid)?.rip;
-            let status = self.single_step_raw()?;
+            let Some(status) = self.step_instruction()? else {
+                return Ok(());
+            };
             match self.classify_line_step(status, from)? {
                 StepStop::Exited | StepStop::Signaled | StepStop::Reported => return Ok(()),
                 StepStop::Breakpoint(addr) => {
@@ -409,7 +471,10 @@ impl Debugger {
                         None => return Ok(()),
                     }
                 }
-                None => (self.single_step_raw()?, None),
+                None => match self.step_instruction()? {
+                    Some(status) => (status, None),
+                    None => return Ok(()),
+                },
             };
 
             let stop = self.classify_line_step(status, regs.rip)?;
@@ -484,11 +549,15 @@ impl Debugger {
             tmp.enable(pid)?;
             self.breakpoints.insert(ret_addr, tmp);
         }
-        if self.step_over_current_breakpoint()? {
-            if !had_bp && !self.exited {
-                self.remove_breakpoint(ret_addr)?;
+        match self.step_over_current_breakpoint()? {
+            StepOver::Passed => {}
+            StepOver::Reported => {
+                if !had_bp && !self.exited {
+                    self.remove_breakpoint(ret_addr)?;
+                }
+                return Ok(None);
             }
-            return Ok(None);
+            StepOver::Stopped(status) => return Ok(Some((status, !had_bp))),
         }
         let status = self.cont_until_return(ret_addr, rsp);
         if !had_bp && !self.exited && !matches!(status, Ok(Some(_))) {
@@ -764,6 +833,10 @@ impl Debugger {
                 self.record_signal(tid, sig);
                 return Ok(WaitOutcome::Resumed);
             }
+            if self.take_nostop_signal(status) {
+                self.resume_or_hold(tid);
+                return Ok(WaitOutcome::Resumed);
+            }
         }
 
         if let WaitStatus::Stopped(tid, Signal::SIGTRAP) = status {
@@ -831,8 +904,10 @@ impl Debugger {
                     regs.rip = bp_addr;
                     registers::set_regs(pid, &regs)?;
                     if self.leak.enabled && self.handle_leak_breakpoint(bp_addr)? {
-                        if self.step_over_current_breakpoint()? {
-                            return Ok(WaitOutcome::Reported);
+                        match self.step_over_current_breakpoint()? {
+                            StepOver::Passed => {}
+                            StepOver::Reported => return Ok(WaitOutcome::Reported),
+                            StepOver::Stopped(status) => return Ok(WaitOutcome::Again(status)),
                         }
                         self.resume(pid, false)?;
                         return Ok(WaitOutcome::Resumed);
@@ -892,6 +967,11 @@ fn is_single_step_trap(pid: Pid) -> bool {
     // の停止になる。
     ptrace::getsiginfo(pid)
         .is_ok_and(|info| matches!(info.si_code, libc::TRAP_TRACE | libc::SIGTRAP))
+}
+
+/// シグナルを渡して1命令進めた結果、ハンドラの先頭で停止しているかどうか。
+fn is_at_handler_entry(pid: Pid) -> bool {
+    ptrace::getsiginfo(pid).is_ok_and(|info| info.si_code == libc::SIGTRAP)
 }
 
 /// 先頭が near return (`ret` / `ret imm16`、`rep`/`bnd` 付きを含む) かどうか。
