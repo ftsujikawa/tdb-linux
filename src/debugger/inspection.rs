@@ -143,8 +143,7 @@ impl Debugger {
         registers::set_regs(pid, &regs)
     }
 
-    /// DWARF 情報を使い、現在の PC のスコープにあるローカル変数/仮引数
-    /// `name` の値を読み取る。`print`/`set` の式評価 (`src/expr.rs`) から
+    /// DWARF 情報を使い、現在の PC から見える変数 `name` の値を読み取る。`print`/`set` の式評価 (`src/expr.rs`) から
     /// 呼ばれる。
     pub fn read_variable(&self, name: &str) -> Result<expr::Value> {
         Ok(self.read_variable_typed(name)?.0)
@@ -184,7 +183,7 @@ impl Debugger {
         ))
     }
 
-    /// `print *name` 専用。`name` がポインタ型のローカル変数/仮引数の場合に
+    /// `print *name` 専用。`name` がポインタ型の変数の場合に
     /// 限り、`*<addr式>` の生の8バイト読み(型情報なし)ではなく、DWARF の
     /// 指し示す先の型(pointee)を使って指し示す先の値を読む。指し示す先が
     /// 構造体/配列なら整形済み文字列(`set print pretty`/`set print elements`
@@ -422,8 +421,7 @@ impl Debugger {
         }
     }
 
-    /// DWARF 情報を使い、現在の PC のスコープにあるローカル変数/仮引数
-    /// `name` に値を書き込む。`set` の式評価 (`src/expr.rs`) から呼ばれる。
+    /// DWARF 情報を使い、現在の PC から見える変数 `name` に値を書き込む。`set` の式評価 (`src/expr.rs`) から呼ばれる。
     /// 書き込みバイト数は変数の型サイズ(`DW_AT_byte_size`、最大8バイト)。
     /// 変数の型が浮動小数点数 (`float`/`double`) の場合は値を IEEE754 の
     /// ビット列に変換して書き込み、そうでなければ整数として書き込む
@@ -433,14 +431,14 @@ impl Debugger {
         self.write_typed_value(&addr, &var.ty, value)
     }
 
-    /// ローカル変数/仮引数 `name` の実体アドレスを返す。式の `&x` (アドレス
+    /// 変数 `name` の実体アドレスを返す。式の `&x` (アドレス
     /// 取得演算子) から呼ばれる。
     pub fn variable_address(&self, name: &str) -> Result<u64> {
         self.resolve_variable(name)?.0.address()
     }
 
     /// `base_name->field1[i]->field2...` を評価する。`base_name` は
-    /// ローカル変数/仮引数名で、各ステップの起点は(構造体/配列へのポインタ、
+    /// 変数名で、各ステップの起点は(構造体/配列へのポインタ、
     /// または構造体/配列そのもの)である必要がある。式の `->`/`[]` 演算子
     /// (`src/expr.rs`) から呼ばれる。
     pub fn read_member_chain(
@@ -717,7 +715,8 @@ impl Debugger {
         }
     }
 
-    /// 変数名を現在の PC のスコープで解決し、(場所記述, 変数情報) を返す。
+    /// 変数名を解決し、(場所記述, 変数情報) を返す。現在の PC のスコープの
+    /// ローカル変数/仮引数を先に探し、無ければグローバル変数を探す。
     pub(super) fn resolve_variable(
         &self,
         name: &str,
@@ -725,11 +724,14 @@ impl Debugger {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
         let link_pc = regs.rip.wrapping_sub(self.load_bias);
-        let (sub, var) = self
+        // グローバル変数には関数のフレームベースを渡さない。
+        let (var, frame_base) = self
             .dwarf
             .find_variable(link_pc, name)
+            .map(|(sub, var)| (var, Some(&sub.frame_base)))
+            .or_else(|| Some((self.dwarf.find_global(link_pc, name)?, None)))
             .ok_or_else(|| anyhow!("{}", t!("dbg.var_not_found", name = name)))?;
-        let addr = self.eval_location(&var.location, Some(&sub.frame_base), &regs)?;
+        let addr = self.eval_location(&var.location, frame_base, &regs)?;
         Ok((addr, var.clone()))
     }
 

@@ -48,7 +48,7 @@ help:
                                   t=2進 d/i=10進 c=文字 s=文字列, 例: p/x $rax)
       set $<reg>=<式>           レジスタに式の評価値を設定する(st0-st7は浮動小数点数として、
                                   xmm0-xmm15は下位64bit整数として扱う)
-      set <変数名>=<式>         ローカル変数/仮引数に式の評価値を設定する(DWARF情報が必要)
+      set <変数名>=<式>         変数に式の評価値を設定する(DWARF情報が必要)
       set <変数名>-><メンバ>=<式>  構造体メンバに式の評価値を設定する(->と.は同じ意味、DWARF情報が必要)
       set <変数名>[<添字>]=<式>    配列/ポインタの要素に式の評価値を設定する(DWARF情報が必要)
       set print pretty on|off   構造体を複数行インデント表示するか(既定 off)
@@ -116,7 +116,7 @@ help:
                                   c=char s=string, e.g. p/x $rax)
       set $<reg>=<expr>         Set a register (st0-st7 as floating point, xmm0-xmm15 as the
                                   low 64 bits)
-      set <var>=<expr>          Set a local variable/parameter (requires DWARF info)
+      set <var>=<expr>          Set a variable (requires DWARF info)
       set <var>-><member>=<expr>   Set a struct member (-> and . are equivalent) (requires DWARF info)
       set <var>[<index>]=<expr>    Set an array/pointer element (requires DWARF info)
       set print pretty on|off   Show structs indented across multiple lines (default off)

@@ -1012,3 +1012,156 @@ fn unsupported_wide_types_are_rejected_without_partial_access() {
     assert_contains(&out, "\nchanged = 0\n");
     assert_contains(&out, "Process exited (code=0)");
 }
+
+/// `globals_target.c` の `marker` の行にブレークポイントを設定するコマンド。
+fn break_in_globals(marker: &str) -> String {
+    let (file, source) = if marker == "/* line in other */" {
+        ("other", include_str!("../examples/globals_other.c"))
+    } else {
+        ("target", include_str!("../examples/globals_target.c"))
+    };
+    let line = source
+        .lines()
+        .position(|line| line.contains(marker))
+        .expect("marker line should exist")
+        + 1;
+    format!("break globals_{file}.c:{line}")
+}
+
+fn target_globals() -> std::path::PathBuf {
+    let other = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/globals_other.c");
+    build_example("globals_target", "globals_target.c", &[other])
+}
+
+fn at_globals_end(commands: &[&str]) -> String {
+    let breakpoint = break_in_globals("/* last line */");
+    let mut script = vec![breakpoint.as_str(), "run", "continue"];
+    script.extend(commands);
+    script.extend(["continue", "quit"]);
+    run_script(&target_globals(), &[], &script)
+}
+
+/// TC-EXPR-29: グローバル変数を、ローカル変数と同じように `print` できる。
+#[test]
+fn print_reads_globals_of_every_kind() {
+    let cases = [
+        ("total", "15"),
+        ("big", "18446744073709551615"),
+        ("ratio", "2.5"),
+        ("point", "{x = 3, y = 1.5}"),
+        ("*point_ptr", "{x = 3, y = 1.5}"),
+        ("point.x", "3"),
+        ("point_ptr->y", "1.5"),
+        ("numbers", "{10, 20, 30, 40}"),
+        ("numbers[2]", "30"),
+        ("declared_first", "5"),
+        ("shared_value", "40"),
+        ("&total == &total", "0x0000000000000001 (1)"),
+        ("total * 2 + i", "0x0000000000000024 (36)"),
+    ];
+    let mut commands: Vec<String> = cases.iter().map(|(e, _)| format!("print {e}")).collect();
+    commands.push("print/s text".to_string());
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    let out = at_globals_end(&commands);
+    for (expression, expected) in cases {
+        assert_contains(&out, &format!("\n{expression} = {expected}\n"));
+    }
+    assert_contains(&out, "\"global\"");
+    assert_not_contains(&out, "エラー");
+}
+
+/// TC-EXPR-30: `set` でグローバル変数・メンバ・配列要素を書き換えられる。
+#[test]
+fn set_writes_globals_members_and_elements() {
+    let out = at_globals_end(&[
+        "set total = 70",
+        "set ratio = 0.25",
+        "set point_ptr->x = -8",
+        "set numbers[3] = 41",
+        "print ratio",
+        "print point",
+        "print numbers",
+    ]);
+    assert_contains(&out, "\nratio = 0.25\n");
+    assert_contains(&out, "\npoint = {x = -8, y = 1.5}\n");
+    assert_contains(&out, "\nnumbers = {10, 20, 30, 41}\n");
+    assert_contains(&out, "プロセスは終了しました (code=75)");
+    assert_not_contains(&out, "エラー");
+}
+
+/// TC-EXPR-31: 同じ名前の変数は、仮引数、同じファイルの `static` 変数の順に
+/// 優先する。`extern` 宣言は実体の変数として扱う。
+#[test]
+fn globals_are_resolved_by_scope_and_file() {
+    let breakpoints = [
+        break_in_globals("/* line in add */"),
+        break_in_globals("/* line in use_extern */"),
+        break_in_globals("/* line in other */"),
+    ];
+    let out = run_script(
+        &target_globals(),
+        &[],
+        &[
+            &breakpoints[0],
+            &breakpoints[1],
+            &breakpoints[2],
+            "run",
+            "continue",
+            "print shadowed + 0",
+            "delete 1",
+            "continue",
+            "print shared_value",
+            "print same_name",
+            "print only_in_other",
+            "print shadowed",
+            "watch shared_value",
+            "show globals",
+            "continue",
+            "print same_name + 0",
+            "kill",
+            "quit",
+        ],
+    );
+    assert_contains(&out, "\nshadowed + 0 = 0x0000000000000001 (1)\n");
+    // `print` と `show globals` の両方。
+    assert_count(&out, "\nshared_value = 40\n", 2);
+    assert_contains(&out, "\nonly_in_other = 9\n");
+    assert_count(&out, "\nshadowed = 100\n", 2);
+    assert_count(&out, "\nsame_name = 1\n", 2);
+    assert_contains(&out, "\nsame_name + 0 = 0x0000000000000002 (2)\n");
+    assert_count(&out, "declared_first = ", 1);
+    assert_contains(&out, "ウォッチポイント 4 を shared_value");
+    assert_not_contains(&out, "エラー");
+}
+
+/// TC-EXPR-32 (異常系を含む): ブレークポイントの条件式でグローバル変数を
+/// 使える。見えない変数はこれまでどおりエラーになる。
+#[test]
+fn breakpoint_condition_can_use_globals() {
+    let condition = format!("{} if total == 6", break_in_globals("/* line in add */"));
+    let out = run_script(
+        &target_globals(),
+        &[],
+        &[
+            &condition,
+            "run",
+            "print declared_first",
+            "continue",
+            "print total",
+            "print shadowed",
+            "print i",
+            "print no_such",
+            "continue",
+            "quit",
+        ],
+    );
+    assert_count(&out, "ブレークポイントで停止:", 1);
+    // 起動直後の、対象の関数の外で停止しているときも参照できる。
+    assert_contains(&out, "\ndeclared_first = 5\n");
+    assert_contains(&out, "\ntotal = 6\n");
+    assert_contains(&out, "\nshadowed = 4\n");
+    assert_count(&out, "エラー:", 2);
+    assert_contains(&out, "変数 'i' が見つかりません");
+    assert_contains(&out, "変数 'no_such' が見つかりません");
+    assert_contains(&out, "プロセスは終了しました (code=20)");
+}

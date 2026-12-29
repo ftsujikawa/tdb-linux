@@ -403,34 +403,19 @@ impl Debugger {
 
     /// 変数を監視する (`watch <変数名>`)。まず現在の PC のスコープの
     /// ローカル変数/仮引数を探し、無ければグローバル変数を探す
-    /// (`show globals` と同じ探索)。前者は、関数から戻った時点で監視を
+    /// (`print` と同じ探索)。前者は、関数から戻った時点で監視を
     /// 終えられるように、現在の関数呼び出しと結び付ける。
     pub fn watch_variable(&mut self, name: &str) -> Result<()> {
         let pid = self.pid()?;
         let regs = registers::get_regs(pid)?;
-        if self
-            .dwarf
-            .find_variable(regs.rip.wrapping_sub(self.load_bias), name)
-            .is_some()
-        {
-            let (location, var) = self.resolve_variable(name)?;
-            let addr = location.address()?;
-            let scope = self.watch_scope(addr, &var, &regs);
-            return self.install_watchpoint(
-                addr,
-                var.ty.byte_size() as u8,
-                name.to_string(),
-                scope,
-            );
-        }
-        let var = self
-            .dwarf
-            .globals()
-            .iter()
-            .find(|v| v.name == name)
-            .ok_or_else(|| anyhow!("{}", t!("dbg.var_not_found", name = name)))?;
-        let addr = self.eval_location(&var.location, None, &regs)?.address()?;
-        self.install_watchpoint(addr, var.ty.byte_size() as u8, name.to_string(), None)
+        let link_pc = regs.rip.wrapping_sub(self.load_bias);
+        let is_local = self.dwarf.find_variable(link_pc, name).is_some();
+        let (location, var) = self.resolve_variable(name)?;
+        let addr = location.address()?;
+        let scope = is_local
+            .then(|| self.watch_scope(addr, &var, &regs))
+            .flatten();
+        self.install_watchpoint(addr, var.ty.byte_size() as u8, name.to_string(), scope)
     }
 
     /// 現在の関数の変数 `var` (アドレス `addr`) が有効な関数呼び出しを

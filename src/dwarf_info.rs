@@ -167,6 +167,8 @@ pub struct VarInfo {
     /// `DW_TAG_formal_parameter` (仮引数) なら true、`DW_TAG_variable`
     /// (ローカル変数) なら false。`show locals`/`show args` の絞り込みに使う。
     pub is_param: bool,
+    /// 他のファイルからも参照できる(`static` でない)グローバル変数かどうか。
+    pub is_external: bool,
 }
 
 /// 1つの関数 (`DW_TAG_subprogram`) の情報。
@@ -451,6 +453,23 @@ impl DwarfInfo {
         })
     }
 
+    /// グローバル変数を名前で探す。`static` 変数は別のファイルに同名のものが
+    /// あり得るため、pc (link-time アドレス)を含む関数と同じコンパイル単位の
+    /// ものを優先し、次に `static` でないもの、最後に他のファイルの `static`
+    /// 変数を選ぶ。
+    pub fn find_global(&self, pc: u64, name: &str) -> Option<&VarInfo> {
+        let unit = self
+            .find_subprogram(pc)
+            .map(|sub| sub.frame_base.context.unit_offset);
+        self.globals
+            .iter()
+            .filter(|var| var.name == name)
+            .min_by_key(|var| {
+                let is_same_unit = Some(var.location.context.unit_offset) == unit;
+                (!is_same_unit, !var.is_external)
+            })
+    }
+
     /// コンパイル単位直下(関数の外)にあるグローバル変数の一覧。
     pub fn globals(&self) -> &[VarInfo] {
         &self.globals
@@ -673,6 +692,10 @@ fn build_var<'a>(
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
     is_param: bool,
 ) -> Option<VarInfo> {
+    // `extern` 宣言だけの DIE には場所が無い。実体は別の DIE にある。
+    if entry.attr_value(gimli::DW_AT_declaration).is_some() {
+        return None;
+    }
     let name = die_name(dwarf, unit, &entry)?;
     let mut location = build_location(dwarf, unit, entry.attr_value(gimli::DW_AT_location))?;
     if location.expression.is_none() && location.ranges.is_empty() {
@@ -702,12 +725,17 @@ fn build_var<'a>(
         _ => TypeInfo::Unknown,
     };
     let is_pointer = ty.is_pointer();
+    let is_external = matches!(
+        inherited_attr(unit, entry, gimli::DW_AT_external, 0),
+        Some(gimli::AttributeValue::Flag(true))
+    );
     Some(VarInfo {
         name,
         location,
         is_pointer,
         ty,
         is_param,
+        is_external,
     })
 }
 
