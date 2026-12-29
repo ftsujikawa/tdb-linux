@@ -367,7 +367,7 @@ impl Debugger {
             return Ok(());
         };
         for &tid in &self.threads {
-            if tid != focus {
+            if tid != focus && !self.replaced_threads.contains(&tid) {
                 let _ = bp.remove_from(tid);
             }
         }

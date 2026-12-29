@@ -10,6 +10,8 @@
 /examples/create_target
 /examples/globals_target
 /examples/signal_target
+/examples/exec_target
+/examples/exec_child
 /examples/leak_target
 /examples/break_target
 /examples/orphan_target

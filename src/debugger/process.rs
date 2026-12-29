@@ -135,7 +135,10 @@ impl Debugger {
     pub(super) fn sync_watchpoints_in_other_threads(&mut self) {
         for tid in self.threads.iter().copied().collect::<Vec<_>>() {
             // 初回停止がまだのスレッドには、それを受け取ったときに反映する。
-            if Some(tid) != self.current_tid && !self.pending_initial_stop.contains(&tid) {
+            if Some(tid) != self.current_tid
+                && !self.pending_initial_stop.contains(&tid)
+                && !self.replaced_threads.contains(&tid)
+            {
                 self.with_thread_paused(tid, |dbg| {
                     let _ = dbg.sync_watchpoints(tid);
                 });
@@ -217,7 +220,7 @@ impl Debugger {
     /// そのメモリに反映する。
     pub(super) fn prepare_new_thread(&self, tid: Pid) {
         let _ = self.sync_watchpoints(tid);
-        if Self::process_of(tid) == Some(tid) {
+        if Self::process_of(tid) == Some(tid) && !self.replaced_threads.contains(&tid) {
             for (&addr, bp) in &self.breakpoints {
                 if bp.enabled && !self.is_temporary_breakpoint(addr) {
                     let _ = bp.install_in(tid);
@@ -240,6 +243,9 @@ impl Debugger {
             let Some(process) = Self::process_of(tid) else {
                 continue;
             };
+            if self.replaced_threads.contains(&tid) {
+                continue;
+            }
             if !done.contains(&process) && self.with_thread_paused(tid, |dbg| action(dbg, tid)) {
                 done.insert(process);
             }
@@ -261,6 +267,10 @@ impl Debugger {
         loop {
             self.resume(tid, step)?;
             let status = self.wait_for_thread(tid)?;
+            if let Some(exec_tid) = exec_event_tid(&status) {
+                self.on_exec(exec_tid);
+                return Ok(status);
+            }
             if !self.is_internal_stop(status) {
                 return Ok(status);
             }
@@ -291,6 +301,10 @@ impl Debugger {
             let Some(status) = self.wait_for_thread_or_other_stop(tid, true)? else {
                 return Ok(None);
             };
+            if let Some(exec_tid) = exec_event_tid(&status) {
+                self.on_exec(exec_tid);
+                return Ok(Some(status));
+            }
             if !self.is_internal_stop(status) {
                 return Ok(Some(status));
             }
@@ -340,12 +354,20 @@ impl Debugger {
             self.processes.insert(new_tid);
         }
         self.register_thread(new_tid);
+        // 置き換わったプログラムから作られたものも、同じ新しいプログラムなので、
+        // 元のブレークポイントは書き込まない。
+        if self.replaced_threads.contains(&creator) {
+            self.replaced_threads.insert(new_tid);
+        }
         Some((new_tid, event))
     }
 
     /// `fork` の子にコピーされた、`next` などの一時ブレークポイントを取り除く。
     /// 作成した側のスレッドのためのものなので、子では停止する必要が無い。
     fn remove_temporary_breakpoints_from(&self, tid: Pid) {
+        if self.replaced_threads.contains(&tid) {
+            return;
+        }
         for (&addr, bp) in &self.breakpoints {
             if bp.enabled && self.is_temporary_breakpoint(addr) {
                 let _ = bp.remove_from(tid);
@@ -358,6 +380,35 @@ impl Debugger {
     /// `nostop` のシグナル)で
     /// 停止していれば、処理して再開し、`true` を返す。それ以外の停止は消費
     /// せず、後で `wait_and_report` が報告する。
+    /// `exec` で、追跡中のプロセスが別のプログラムに置き換わったことを報告する。
+    ///
+    /// 置き換わったプログラムには、元のブレークポイントやシンボル情報が合わない。
+    /// 古いブレークポイントの `int3` を新しいプログラムに書き込まないよう、
+    /// そのプロセスは `replaced_threads` に記録して書き込みの対象から外す。
+    /// 終了は従来どおり報告する。置き換わったのがデバッグ対象そのものなら、
+    /// 追跡を外して、そこで追跡を終える。
+    pub(super) fn on_exec(&mut self, tid: Pid) {
+        let process = Self::process_of(tid).unwrap_or(tid);
+        let members: Vec<Pid> = self
+            .threads
+            .iter()
+            .copied()
+            .filter(|&t| t == tid || Self::process_of(t) == Some(process))
+            .collect();
+        if self.pid == Some(process) {
+            println!("{}", t!("dbg.exec_main", path = self.program.display()));
+            for member in members {
+                self.on_thread_gone(member);
+            }
+            self.mark_exited();
+            let _ = ptrace::detach(tid, None);
+        } else {
+            println!("{}", t!("dbg.exec_child", pid = process.as_raw()));
+            self.replaced_threads.extend(members);
+            self.resume_or_hold(tid);
+        }
+    }
+
     fn service_internal_stop(&mut self, tid: Pid) -> bool {
         let peek = WaitPidFlag::WSTOPPED
             | WaitPidFlag::WNOHANG
@@ -373,11 +424,15 @@ impl Debugger {
             }
             _ => return false,
         };
+        if event == libc::PTRACE_EVENT_EXEC {
+            let _ = self.wait_status(Some(tid), WaitPidFlag::WNOHANG | WaitPidFlag::__WALL);
+            self.on_exec(tid);
+            return true;
+        }
         let is_initial = self.pending_initial_stop.contains(&tid);
         let is_pause = signal == Signal::SIGSTOP && self.pending_pause_stop.contains(&tid);
-        let is_exec = event == 0 && signal == Signal::SIGTRAP && is_exec_trap(tid);
         let is_nostop = event == 0 && self.is_nostop_signal(signal);
-        if event == 0 && !is_initial && !is_pause && !is_exec && !is_nostop {
+        if event == 0 && !is_initial && !is_pause && !is_nostop {
             return false;
         }
         let flags = WaitPidFlag::WNOHANG | WaitPidFlag::__WALL;
@@ -611,6 +666,7 @@ impl Debugger {
         self.threads.remove(&tid);
         self.thread_ids.retain(|_, &mut t| t != tid);
         self.processes.remove(&tid);
+        self.replaced_threads.remove(&tid);
         self.pending_pause_stop.remove(&tid);
         self.pending_signals.remove(&tid);
         if self.current_tid == Some(tid) {
@@ -634,6 +690,11 @@ impl Debugger {
     /// 踏み越えてから再度有効化してから再開する
     /// (`step_over_current_breakpoint` の他スレッド版)。
     fn release_held_thread(&mut self, tid: Pid) {
+        if self.replaced_threads.contains(&tid) {
+            // 置き換わったプログラムには、元のブレークポイントを書き戻さない。
+            let _ = self.resume(tid, false);
+            return;
+        }
         let Ok(mut regs) = registers::get_regs(tid) else {
             return;
         };
@@ -880,6 +941,7 @@ impl Debugger {
         self.pending_signals.clear();
         self.locked_tid = None;
         self.processes.clear();
+        self.replaced_threads.clear();
 
         let path = CString::new(self.program.as_os_str().to_str().unwrap())?;
         let mut c_args: Vec<CString> = vec![path.clone()];
@@ -983,6 +1045,7 @@ impl Debugger {
             Options::PTRACE_O_TRACECLONE
                 | Options::PTRACE_O_TRACEFORK
                 | Options::PTRACE_O_TRACEVFORK
+                | Options::PTRACE_O_TRACEEXEC
                 | Options::PTRACE_O_EXITKILL,
         )
         .context("failed to set ptrace options")?;
@@ -1059,6 +1122,7 @@ impl Debugger {
         self.pending_signals.clear();
         self.locked_tid = None;
         self.processes.clear();
+        self.replaced_threads.clear();
     }
 
     pub fn program_path(&self) -> &Path {
@@ -1070,14 +1134,12 @@ impl Debugger {
     }
 }
 
-/// `execve` の完了を知らせる `SIGTRAP`(カーネルがプロセス自身の名前で送る)に
-/// よる停止かどうか。
-fn is_exec_trap(tid: Pid) -> bool {
-    ptrace::getsiginfo(tid).is_ok_and(|info| {
-        info.si_signo == libc::SIGTRAP
-            && info.si_code == libc::SI_USER
-            && unsafe { info.si_pid() } == tid.as_raw()
-    })
+/// `status` が `exec` の完了を知らせる停止なら、その tid を返す。
+pub(super) fn exec_event_tid(status: &WaitStatus) -> Option<Pid> {
+    match *status {
+        WaitStatus::PtraceEvent(tid, Signal::SIGTRAP, libc::PTRACE_EVENT_EXEC) => Some(tid),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

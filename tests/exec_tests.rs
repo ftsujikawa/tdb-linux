@@ -1454,3 +1454,84 @@ fn termination_of_one_forked_process_moves_the_focus_to_the_other() {
         assert_not_contains(&session.finish(), "ESRCH");
     }
 }
+
+const EXEC_REPLACED: &str = "exec で別のプログラムに置き換わりました";
+
+/// `exec_target` と、置き換えるプログラム `exec_child` を用意する。
+fn exec_fixtures() -> (std::path::PathBuf, String) {
+    let target = build_example("exec_target", "exec_target.c", &[]);
+    let child = build_example("exec_child", "exec_child.c", &[]);
+    (target, child.display().to_string())
+}
+
+fn exec_line(marker: &str) -> usize {
+    include_str!("../examples/exec_target.c")
+        .lines()
+        .position(|line| line.contains(marker))
+        .expect("marker line should exist")
+        + 1
+}
+
+/// TC-EXEC-49: `fork` した子が `exec` で別のプログラムになっても、子にデバッグ
+/// 対象のブレークポイントは入らず、報告して追跡を外す。親のブレークポイントは
+/// 従来どおり止まり、終了コードは子の結果を含む。
+#[test]
+fn exec_of_a_forked_child_is_reported_and_detached() {
+    let (target, child) = exec_fixtures();
+    let breakpoint = format!("break exec_target.c:{}", exec_line("helper line"));
+    let mut script = vec![breakpoint.as_str(), "run"];
+    script.extend(["continue"; 10]);
+    let out = run_script(&target, &[&child], &script);
+    assert_count(&out, EXEC_REPLACED, 1);
+    assert_count(&out, "ブレークポイントで停止:", 3);
+    // 置き換わった子の終了も、従来どおり報告する(終了コードは exec_child の 6)。
+    assert_contains(&out, "子プロセス (pid=");
+    assert_contains(&out, "が終了しました (code=6)");
+    assert_contains(&out, "プロセスは終了しました (code=10)");
+    assert_not_contains(&out, "停止 (SIGTRAP)");
+    assert_not_contains(&out, "予期しない wait 状態");
+}
+
+/// TC-EXEC-50: 追跡中のプログラム自身が `exec` すると、追跡を終えて報告する。
+/// ブレークポイントは止まらず、`run` で再実行できる。
+#[test]
+fn exec_of_the_debugged_program_ends_tracing_and_allows_rerun() {
+    let (target, child) = exec_fixtures();
+    let breakpoint = format!("break exec_target.c:{}", exec_line("helper line"));
+    let out = run_script(
+        &target,
+        &[&child, "self"],
+        &[
+            &breakpoint,
+            "run",
+            "continue",
+            "info threads",
+            "run",
+            "continue",
+            "quit",
+        ],
+    );
+    assert_count(&out, EXEC_REPLACED, 2);
+    assert_count(&out, "プロセスを起動しました", 2);
+    assert_not_contains(&out, "ブレークポイントで停止:");
+    assert_not_contains(&out, "停止 (SIGTRAP)");
+    // 追跡を終えた後の `info threads` だけがエラーになる。再実行後は何も起きない。
+    assert_count(&out, "エラー: プロセスは実行されていません", 1);
+}
+
+/// TC-EXEC-51: `fork` の行から `next` で進め、子が `exec` して終了するまで
+/// 待っても、固まらず、予期しない停止を表示しない。
+#[test]
+fn next_over_fork_and_exec_keeps_stepping() {
+    let (target, child) = exec_fixtures();
+    let breakpoint = format!("break exec_target.c:{}", exec_line("fork line"));
+    let mut script = vec![breakpoint.as_str(), "run", "continue"];
+    script.extend(["next"; 6]);
+    script.extend(["continue"; 6]);
+    let out = run_script(&target, &[&child], &script);
+    assert_count(&out, EXEC_REPLACED, 1);
+    assert_contains(&out, &format!("exec_target.c:{}\n", exec_line("wait line")));
+    assert_contains(&out, "プロセスは終了しました (code=10)");
+    assert_not_contains(&out, "予期しない wait 状態");
+    assert_not_contains(&out, "停止 (SIGTRAP)");
+}

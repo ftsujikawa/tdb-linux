@@ -134,6 +134,10 @@ pub struct Debugger {
     /// ここに載っている各プロセスへ個別にインストールする必要がある
     /// (`threads` はスレッド単位、こちらはプロセス単位の集合)。
     processes: HashSet<Pid>,
+    /// `exec` で別のプログラムに置き換わった(デバッグ対象ではなくなった)
+    /// プロセスのスレッド。終了は報告するが、ブレークポイントやウォッチポイント
+    /// の書き込みは行わない。
+    replaced_threads: HashSet<Pid>,
 }
 
 /// 起動時に解決する、未実行のときに指定されたブレークポイント。
@@ -227,6 +231,7 @@ impl Debugger {
             silent_signal_origin: None,
             locked_tid: None,
             processes: HashSet::new(),
+            replaced_threads: HashSet::new(),
         })
     }
 

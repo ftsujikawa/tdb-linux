@@ -1,4 +1,5 @@
 use super::breakpoints::is_int3_trap;
+use super::process::exec_event_tid;
 use super::{Debugger, ReturnTarget};
 use crate::breakpoint::Breakpoint;
 use crate::registers;
@@ -74,6 +75,7 @@ impl Debugger {
         }
         match self.step_instruction()? {
             None => return Ok(StepOver::Reported),
+            Some(status) if exec_event_tid(&status).is_some() => return Ok(StepOver::Reported),
             Some(WaitStatus::Exited(tid, code)) => {
                 self.mark_thread_exited(tid);
                 println!("{}", t!("dbg.process_exited", code = code));
@@ -209,7 +211,10 @@ impl Debugger {
             }
         }
         let status = self.resume_and_wait(pid, true)?;
-        if at_bp && !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
+        if at_bp
+            && !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..))
+            && exec_event_tid(&status).is_none()
+        {
             if let Some(bp) = self.breakpoints.get_mut(&regs.rip) {
                 bp.enable(pid)?;
             }
@@ -277,6 +282,10 @@ impl Debugger {
     /// 終了はここでメッセージ表示と `self.exited` の更新まで行う。
     /// ブレークポイントの `int3` を踏んだ場合は `rip` をその場で補正する。
     fn classify_wait(&mut self, status: WaitStatus) -> Result<StepStop> {
+        if exec_event_tid(&status).is_some() {
+            // 置き換わったプログラムは追跡しない(`on_exec` で処理済み)。
+            return Ok(StepStop::Exited);
+        }
         match status {
             WaitStatus::Exited(tid, code) => {
                 self.mark_thread_exited(tid);
@@ -790,6 +799,14 @@ impl Debugger {
     /// `waitpid` で受け取った1つのイベントを処理する
     /// (詳細は `wait_and_report` を参照)。
     fn handle_wait_status(&mut self, status: WaitStatus) -> Result<WaitOutcome> {
+        if let Some(tid) = exec_event_tid(&status) {
+            self.on_exec(tid);
+            return Ok(if self.exited {
+                WaitOutcome::Reported
+            } else {
+                WaitOutcome::Resumed
+            });
+        }
         if let WaitStatus::PtraceEvent(creator, Signal::SIGTRAP, _) = status {
             // 初回停止は、このループが受け取ったときに処理する。
             self.register_created_thread(status);

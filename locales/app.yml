@@ -436,6 +436,12 @@ dbg.stopped_sigtrap:
 dbg.stopped_signal:
   ja: "シグナル %{sig} を受信して停止しました"
   en: "Stopped after receiving signal %{sig}"
+dbg.exec_main:
+  ja: "[プログラムが exec で別のプログラムに置き換わりました: %{path}。追跡を終了します]"
+  en: "[The program was replaced by exec: %{path}. Tracing has ended]"
+dbg.exec_child:
+  ja: "[子プロセス (pid=%{pid}) が exec で別のプログラムに置き換わりました。ブレークポイントは設定せず、終了は報告します]"
+  en: "[Child process (pid=%{pid}) was replaced by exec. Breakpoints will not be set in it; its exit is still reported]"
 dbg.signal_received:
   ja: "シグナル %{sig} を受信しました"
   en: "Received signal %{sig}"
