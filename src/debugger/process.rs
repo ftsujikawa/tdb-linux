@@ -229,6 +229,33 @@ impl Debugger {
         }
     }
 
+    /// `tid` の自動アタッチ直後の初回停止が、まだ受け取られていなければ、
+    /// ここで受け取る(`pending_initial_stop` を消す)。
+    ///
+    /// 初回停止を受け取らずに再開すると、その停止は再開で消費されるが
+    /// `pending_initial_stop` には残る。後で届く本当のブレークポイントの停止を
+    /// 初回停止と取り違えて読み飛ばし、`rip` を戻さずに再開して SIGSEGV に
+    /// なる。初回停止が 1 秒以内に届かなければ、再開せずにエラーを返す。
+    pub(super) fn settle_initial_stop(&mut self, tid: Pid) -> nix::Result<()> {
+        const TIMEOUT: Duration = Duration::from_secs(1);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match self.wait_status(Some(tid), WaitPidFlag::WNOHANG | WaitPidFlag::__WALL) {
+                Ok(WaitStatus::StillAlive) => {
+                    if Instant::now() >= deadline {
+                        return Err(Errno::ETIMEDOUT);
+                    }
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                Ok(_) | Err(Errno::ECHILD) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        self.pending_initial_stop.remove(&tid);
+        self.prepare_new_thread(tid);
+        Ok(())
+    }
+
     /// フォーカス中のものとは別のメモリを持つプロセス(`fork` の親子)の
     /// それぞれについて、スレッドを1つ選び、停止させた状態で `action` を行う。
     /// 終了済みのメインスレッドなどでは行えないため、同じプロセスの別の

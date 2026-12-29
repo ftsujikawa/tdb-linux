@@ -72,6 +72,9 @@ impl Debugger {
     /// 停止中のスレッド `tid` を、1命令だけ (`step`) または次の停止まで
     /// 再開する。停止の原因になったシグナルがあれば、対象に渡す。
     pub(super) fn resume(&mut self, tid: Pid, step: bool) -> nix::Result<()> {
+        if self.pending_initial_stop.contains(&tid) {
+            self.settle_initial_stop(tid)?;
+        }
         let request = if step {
             libc::PTRACE_SINGLESTEP
         } else {
